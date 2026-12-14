@@ -83,6 +83,7 @@ pub fn store_balance_in_db(portfolio: &Portfolio) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::{thread, time::Duration};
 
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -130,7 +131,17 @@ mod tests {
         db.flush().unwrap();
         drop(db);
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let db = open_private(&dir).unwrap();
+        // sled's flusher thread lets go of the file lock a moment after the drop, so the
+        // reopen waits for it (up to 5 s) instead of racing it. Every try pauses first, so no
+        // line runs only when the lock is late.
+        let reopen = || {
+            thread::sleep(Duration::from_millis(10));
+            open_private(&dir)
+        };
+        let db = std::iter::repeat_with(reopen)
+            .take(500)
+            .find_map(Result::ok)
+            .unwrap();
         assert_eq!(db.get("k").unwrap().as_deref(), Some(&b"v"[..]));
         assert_eq!(mode(&dir), 0o700);
     }
