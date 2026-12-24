@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use yahoo_finance_api as yahoo;
 
-use crate::money::{dec, div, percent_change, to_f64, Decimal};
+use crate::money::{dec, div, percent_change, sum, to_f64, Decimal};
 use crate::services::quotes::{DailyBar, Quote, QuoteError, QuoteProvider};
 
 #[path = "position_io.rs"]
@@ -406,10 +406,18 @@ impl PortfolioPosition {
                 return Decimal::ZERO;
             }
             // Use purchased quantity if available, otherwise fall back to amount
-            self.last_spot * self.quantity_dec() * self.fx_factor_dec()
+            self.value_at(self.last_spot)
         } else {
             self.amount
         }
+    }
+
+    /// Base-currency value of the held quantity at `price` (quote currency)
+    /// and the current FX rate.
+    pub(crate) fn value_at(&self, price: Decimal) -> Decimal {
+        price
+            .saturating_mul(self.quantity_dec())
+            .saturating_mul(self.fx_factor_dec())
     }
 
     /// The data-format amount: the sum of purchase quantities, or `Amount`
@@ -423,7 +431,7 @@ impl PortfolioPosition {
         if self.purchases.is_empty() {
             self.amount
         } else {
-            self.purchases.iter().map(|p| p.quantity).sum()
+            sum(self.purchases.iter().map(|p| p.quantity))
         }
     }
 
@@ -594,8 +602,9 @@ impl PortfolioPosition {
             .fold((Decimal::ZERO, Decimal::ZERO), |(q, c), p| {
                 let price = p.effective_price().unwrap_or(Decimal::ZERO);
                 (
-                    q + p.quantity,
-                    c + p.quantity * price + p.fees.unwrap_or(Decimal::ZERO),
+                    q.saturating_add(p.quantity),
+                    c.saturating_add(p.quantity.saturating_mul(price))
+                        .saturating_add(p.fees.unwrap_or(Decimal::ZERO)),
                 )
             });
         div(cost, quantity)
@@ -617,7 +626,7 @@ impl PortfolioPosition {
         if !self.invested_fx_known() {
             return None;
         }
-        let invested = self.average_cost_dec()? * self.quantity_dec() * self.fx_factor_dec();
+        let invested = self.value_at(self.average_cost_dec()?);
         (invested > Decimal::ZERO).then_some(invested)
     }
 
@@ -631,7 +640,7 @@ impl PortfolioPosition {
             return None;
         }
         let invested = self.total_invested_dec()?;
-        Some(self.balance_dec() - invested)
+        Some(self.balance_dec().saturating_sub(invested))
     }
 
     pub fn historic_variation_percent(&self) -> Option<f64> {
@@ -646,7 +655,9 @@ impl PortfolioPosition {
     pub fn previous_day_value_dec(&self) -> Decimal {
         let value = self.balance_dec();
         match (self.daily_variation_percent(), self.previous_close) {
-            (Some(_), Some(prev)) => div(value * prev, self.last_spot).unwrap_or(value),
+            (Some(_), Some(prev)) => {
+                div(value.saturating_mul(prev), self.last_spot).unwrap_or(value)
+            }
             _ => value,
         }
     }
@@ -654,7 +665,8 @@ impl PortfolioPosition {
     /// Base-currency change since the previous close, if a daily change is known.
     pub fn day_pnl_dec(&self) -> Option<Decimal> {
         self.daily_variation_percent()?;
-        Some(self.balance_dec() - self.previous_day_value_dec())
+        let previous = self.previous_day_value_dec();
+        Some(self.balance_dec().saturating_sub(previous))
     }
 
     pub fn daily_variation_percent(&self) -> Option<f64> {

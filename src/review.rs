@@ -83,7 +83,9 @@ impl Review {
             let tolerance = target.tolerance_percent.unwrap_or(5.0);
             let within_tolerance = drift.abs() <= tolerance;
 
-            let value = to_f64(dec(portfolio_value) * dec(actual_percent) / Decimal::ONE_HUNDRED);
+            let value = to_f64(
+                dec(portfolio_value).saturating_mul(dec(actual_percent)) / Decimal::ONE_HUNDRED,
+            );
 
             allocations.push(AllocationReview {
                 asset_class: target.asset_class.clone(),

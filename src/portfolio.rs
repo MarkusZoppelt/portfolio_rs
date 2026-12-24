@@ -10,7 +10,7 @@ use eyre::{bail, Result};
 use futures::future::join_all;
 use piechart::{Chart, Color};
 
-use crate::money::{dec, div, percent_change, percent_of, to_f64, Decimal};
+use crate::money::{dec, div, percent_change, percent_of, sum, to_f64, Decimal};
 use crate::position::{PortfolioPosition, PriceStatus};
 use crate::services::quotes::{AnyProvider, QuoteError, QuoteProvider};
 
@@ -53,10 +53,7 @@ impl Portfolio {
 
     /// [`Self::get_total_value`] as a [`Decimal`].
     pub fn total_value_dec(&self) -> Decimal {
-        self.positions
-            .iter()
-            .map(PortfolioPosition::balance_dec)
-            .sum()
+        sum(self.positions.iter().map(PortfolioPosition::balance_dec))
     }
 
     /// Positions that count towards market (period) returns: ticker holdings
@@ -69,11 +66,9 @@ impl Portfolio {
 
     /// Current base-currency value of [`Self::market_priced_securities`].
     pub fn current_securities_value(&self) -> f64 {
-        to_f64(
-            self.market_priced_securities()
-                .map(PortfolioPosition::balance_dec)
-                .sum(),
-        )
+        to_f64(sum(self
+            .market_priced_securities()
+            .map(PortfolioPosition::balance_dec)))
     }
 
     /// `(invested, unrealized PnL)` from [`PortfolioPosition::total_invested`]
@@ -99,8 +94,8 @@ impl Portfolio {
                 continue;
             }
             if let (Some(inv), Some(p)) = (position.total_invested_dec(), position.pnl_dec()) {
-                invested += inv;
-                pnl += p;
+                invested = invested.saturating_add(inv);
+                pnl = pnl.saturating_add(p);
             }
         }
         (invested, pnl)
@@ -121,13 +116,14 @@ impl Portfolio {
         let mut breakdown = ValueBreakdown::default();
         for position in &self.positions {
             let value = position.balance_dec();
-            breakdown.total += value;
+            let previous_day = position.previous_day_value_dec();
+            breakdown.total = breakdown.total.saturating_add(value);
             if position.is_cash() {
-                breakdown.cash += value;
+                breakdown.cash = breakdown.cash.saturating_add(value);
             } else {
-                breakdown.securities += value;
+                breakdown.securities = breakdown.securities.saturating_add(value);
             }
-            breakdown.previous_day += position.previous_day_value_dec();
+            breakdown.previous_day = breakdown.previous_day.saturating_add(previous_day);
         }
         breakdown
     }
@@ -216,16 +212,16 @@ impl Portfolio {
                 continue;
             }
             let class = position.get_asset_class();
-            balances
+            let (_, balance) = balances
                 .entry(class.to_lowercase())
-                .or_insert_with(|| (class.to_string(), Decimal::ZERO))
-                .1 += position.balance_dec();
+                .or_insert_with(|| (class.to_string(), Decimal::ZERO));
+            *balance = balance.saturating_add(position.balance_dec());
         }
         balances
             .into_values()
             .map(|(class, balance)| {
-                let percentage =
-                    div(balance * Decimal::ONE_HUNDRED, total_value).unwrap_or(Decimal::ZERO);
+                let percentage = div(balance.saturating_mul(Decimal::ONE_HUNDRED), total_value)
+                    .unwrap_or(Decimal::ZERO);
                 (class, to_f64(percentage))
             })
             .collect()
@@ -664,8 +660,8 @@ fn like_for_like_values<'a>(
         let Some(close) = close.filter(|c| *c > 0.0) else {
             continue;
         };
-        historic += dec(close) * position.quantity_dec() * position.fx_factor_dec();
-        current += position.balance_dec();
+        historic = historic.saturating_add(position.value_at(dec(close)));
+        current = current.saturating_add(position.balance_dec());
     }
     (to_f64(historic), to_f64(current))
 }
@@ -683,7 +679,7 @@ pub struct ValueBreakdown {
 impl ValueBreakdown {
     /// Change of the total since the previous close.
     pub fn day_pnl(&self) -> f64 {
-        to_f64(self.total - self.previous_day)
+        to_f64(self.total.saturating_sub(self.previous_day))
     }
 
     /// [`Self::day_pnl`] in percent of the previous-close total, 0 when that is not positive.
@@ -777,6 +773,43 @@ mod tests {
         ));
         assert_eq!(only_missing.get_total_value(), 0.0);
         assert!(only_missing.get_allocation().is_empty());
+    }
+
+    /// Values near the end of the Decimal range must not panic anywhere.
+    #[tokio::test]
+    async fn huge_values_saturate_in_every_report() {
+        let positions = r#"[
+          {"Ticker": "BIG", "AssetClass": "Stocks", "Amount": 1,
+           "Purchases": [{"Date": "2024-01-05", "Quantity": 7e27, "Price": 7e27, "Fees": 7e28},
+                         {"Date": "2024-01-06", "Quantity": 7e28, "Price": 1},
+                         {"Date": "2024-01-07", "Quantity": -7e27, "Price": 7e27, "Fees": 7e28}]},
+          {"Ticker": "GONE", "AssetClass": "Stocks", "Amount": 7e28, "Currency": "EUR",
+           "Purchases": [{"Date": "2024-01-05", "Quantity": 7e28, "Price": 7e28}]},
+          {"Name": "Cash", "AssetClass": "Cash", "Amount": 7e28},
+          {"Name": "More", "AssetClass": "cash", "Amount": 7e28}]"#;
+        let quotes = crate::FixtureProvider::from_json(
+            r#"{"latest": {"BIG": {"price": 5e27, "previous_close": 1e27}}}"#,
+        )
+        .unwrap();
+        let (portfolio, _) = crate::create_live_portfolio_with(
+            std::sync::Arc::new(quotes),
+            positions.to_string(),
+            "EUR",
+            false,
+        )
+        .await;
+        let max = to_f64(Decimal::MAX);
+        assert_eq!(portfolio.get_total_value(), max);
+        assert_eq!(portfolio.value_breakdown().cash, Decimal::MAX);
+        let policy = crate::policy::default_balanced_growth_policy();
+        let context = crate::context::PortfolioContext::from_portfolio(&portfolio, "EUR", "");
+        assert!(context.to_json().is_ok());
+        let buffer = crate::context::CashBuffer::new(&portfolio, Some(&policy));
+        assert_eq!(buffer.actual, max);
+        let review = crate::review::Review::from_portfolio_and_policy(&portfolio, &policy, "EUR");
+        assert_eq!(review.allocations.len(), 5);
+        let simulation = crate::simulate::simulate_rebalance(&portfolio, &policy, "EUR");
+        assert!(!simulation.scenarios.is_empty());
     }
 
     #[test]

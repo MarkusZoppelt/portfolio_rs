@@ -5,7 +5,7 @@ use eyre::{eyre, Result};
 use serde::Serialize;
 
 use crate::mcp::dto::{money as cents, sum_money};
-use crate::money::{percent_of, to_f64, Decimal};
+use crate::money::{percent_of, sum, to_f64, Decimal};
 use crate::policy::Policy;
 use crate::portfolio::Portfolio;
 use crate::position::PriceStatus;
@@ -63,19 +63,15 @@ pub struct CashBuffer {
 
 impl CashBuffer {
     pub fn new(portfolio: &Portfolio, policy: Option<&Policy>) -> Self {
-        let actual: Decimal = portfolio
-            .positions
-            .iter()
-            .filter(|p| p.is_cash())
-            .map(|p| p.balance_dec())
-            .sum();
+        let cash = portfolio.positions.iter().filter(|p| p.is_cash());
+        let actual = sum(cash.map(|p| p.balance_dec()));
         let minimum = policy
             .and_then(|p| p.constraints.minimum_cash_amount)
             .and_then(Decimal::from_f64_retain);
         Self {
             minimum: minimum.map(|m| to_f64(m.round_dp(2))),
             actual: to_f64(actual.round_dp(2)),
-            surplus: minimum.map(|m| to_f64((actual - m).round_dp(2))),
+            surplus: minimum.map(|m| to_f64(actual.saturating_sub(m).round_dp(2))),
         }
     }
 }
@@ -199,7 +195,7 @@ impl PortfolioContext {
                 .entry(asset_class.to_lowercase())
                 .or_insert_with(|| (asset_class.clone(), Some(Decimal::ZERO), 0));
             allocation_entry.1 = match (allocation_entry.1, value_dec) {
-                (Some(sum), Some(v)) => Some(sum + v),
+                (Some(sum), Some(v)) => Some(sum.saturating_add(v)),
                 _ => None,
             };
             allocation_entry.2 += 1;

@@ -3,7 +3,7 @@
 //! Everything here works on an already priced [`Portfolio`]; nothing does I/O.
 
 use super::dto::*;
-use crate::money::{dec, percent_of, to_f64, Decimal};
+use crate::money::{dec, div, percent_of, sum, to_f64, Decimal};
 use crate::policy::Policy;
 use crate::portfolio::Portfolio;
 use crate::position::{parse_purchase_date, ExcludedBasis, PortfolioPosition, PriceStatus};
@@ -104,7 +104,7 @@ pub fn value_base(p: &PortfolioPosition) -> Option<Decimal> {
 }
 
 fn total_known(positions: &[&PortfolioPosition]) -> Decimal {
-    positions.iter().filter_map(|p| value_base(p)).sum()
+    sum(positions.iter().filter_map(|p| value_base(p)))
 }
 
 /// Portfolio-level cost basis and PnL, in the same scope as the CLI
@@ -132,7 +132,7 @@ fn sum_known(
     let parts: Vec<Option<Decimal>> = scope.iter().map(|p| part(p)).collect();
     *partial |= parts.iter().any(Option::is_none);
     let known: Vec<Decimal> = parts.into_iter().flatten().collect();
-    (!known.is_empty() || scope.is_empty()).then(|| known.into_iter().sum())
+    (!known.is_empty() || scope.is_empty()).then(|| sum(known))
 }
 
 pub fn portfolio_pnl(portfolio: &Portfolio) -> PortfolioPnl {
@@ -157,8 +157,8 @@ pub fn portfolio_pnl(portfolio: &Portfolio) -> PortfolioPnl {
     let day_pnl = sum_known(&market, &mut partial, |p| {
         let d = dec(p.daily_variation_percent()?);
         let value = value_base(p)?;
-        let denom = Decimal::ONE_HUNDRED + d;
-        (!denom.is_zero()).then(|| value * d / denom)
+        let previous = Decimal::ONE_HUNDRED.saturating_add(d);
+        div(value.saturating_mul(d), previous)
     });
     let unrealized_pnl_percent = match (unrealized_pnl, invested) {
         (Some(pnl), Some(inv)) => percent_of(pnl, inv),
@@ -514,7 +514,7 @@ pub const PLAUSIBLE_PRICE_FACTOR: f64 = 2.0;
 fn excluded_max(p: &PortfolioPosition) -> Option<Decimal> {
     match p.excluded_estimate() {
         Some((v, ExcludedBasis::LastPrice)) if p.estimate_assumed_as_of().is_none() => {
-            Some(v * dec(PLAUSIBLE_PRICE_FACTOR))
+            Some(v.saturating_mul(dec(PLAUSIBLE_PRICE_FACTOR)))
         }
         _ => None,
     }
@@ -522,7 +522,9 @@ fn excluded_max(p: &PortfolioPosition) -> Option<Decimal> {
 
 /// Sum of maximum plausible values; `None` (unbounded) if any is unbounded.
 fn sum_max<'a>(it: impl Iterator<Item = &'a &'a PortfolioPosition>) -> Option<Decimal> {
-    it.map(|p| excluded_max(p)).sum()
+    it.map(|p| excluded_max(p))
+        .collect::<Option<Vec<_>>>()
+        .map(sum)
 }
 
 /// Share range of a part `priced` (plus own excluded positions up to
@@ -537,13 +539,13 @@ pub fn share_range(
 ) -> (f64, f64) {
     let min = match other {
         (false, _) => percent_of(priced, total),
-        (true, Some(m)) => percent_of(priced, total + m),
+        (true, Some(m)) => percent_of(priced, total.saturating_add(m)),
         (true, None) => Some(Decimal::ZERO),
     }
     .map_or(0.0, pct);
     let max = match own {
         (false, _) => percent_of(priced, total),
-        (true, Some(m)) => percent_of(priced + m, total + m),
+        (true, Some(m)) => percent_of(priced.saturating_add(m), total.saturating_add(m)),
         (true, None) => Some(dec(100.0)),
     }
     .map_or(100.0, pct);
@@ -629,7 +631,7 @@ pub fn allocation_with(
         _ if excluded.is_empty() => (Some(0.0), None),
         None => (None, None),
         Some(est) => {
-            let e: Decimal = est.iter().map(|(v, _)| *v).sum();
+            let e = sum(est.iter().map(|(v, _)| *v));
             let basis = if est
                 .iter()
                 .any(|(_, b)| *b == ExcludedBasis::CostBasisAssumedBase)
@@ -641,7 +643,9 @@ pub fn allocation_with(
                 ExcludedBasis::LastPrice
             };
             (
-                Some(pct(percent_of(e, total + e).unwrap_or(Decimal::ZERO))),
+                Some(pct(
+                    percent_of(e, total.saturating_add(e)).unwrap_or(Decimal::ZERO)
+                )),
                 Some(basis.as_str()),
             )
         }
@@ -660,15 +664,14 @@ pub fn allocation_with(
                 gain_factors.insert(p.get_asset_class().to_string(), f);
                 f
             };
-            Some(v * dec(f))
+            Some(v.saturating_mul(dec(f)))
         })
-        .sum();
-    let estimated: Decimal = excluded
-        .iter()
-        .filter_map(|p| p.excluded_estimate().map(|(v, _)| v))
-        .sum();
+        .collect::<Option<Vec<_>>>()
+        .map(sum);
+    let estimates = excluded.iter().filter_map(|p| p.excluded_estimate());
+    let with_excluded = total.saturating_add(sum(estimates.map(|(v, _)| v)));
     let materiality_share =
-        weighted.map(|w| pct(percent_of(w, total + estimated).unwrap_or(Decimal::ZERO)));
+        weighted.map(|w| pct(percent_of(w, with_excluded).unwrap_or(Decimal::ZERO)));
     let immaterial = !complete && materiality_share.is_some_and(|v| v < min_share);
     // Group case-insensitively, keeping the first spelling seen. A class with
     // any unpriced position has an unknown value (never a partial sum or 0).
@@ -686,7 +689,7 @@ pub fn allocation_with(
             .entry(key.clone())
             .or_insert_with(|| (p.get_asset_class().to_string(), Some(Decimal::ZERO)));
         entry.1 = match (entry.1, value_base(p)) {
-            (Some(sum), Some(v)) => Some(sum + v),
+            (Some(sum), Some(v)) => Some(sum.saturating_add(v)),
             // Immaterial exclusions: the class is its priced part.
             (Some(sum), None) if immaterial => Some(sum),
             _ => None,
@@ -694,7 +697,8 @@ pub fn allocation_with(
         if let Some(v) = value_base(p) {
             *rounded_sums.entry(key.clone()).or_default() += money(v);
         }
-        *priced.entry(key).or_default() += value_base(p).unwrap_or(Decimal::ZERO);
+        let class_priced = priced.entry(key).or_default();
+        *class_priced = class_priced.saturating_add(value_base(p).unwrap_or(Decimal::ZERO));
     }
     let range = |key: &str| -> Option<(f64, f64)> {
         if complete || immaterial {
@@ -853,7 +857,8 @@ fn class_row(
         // Partial data: no drift or amount, a band status only when certain.
         Err((min, max)) => row.status = range_status(min, max, low, high).to_string(),
         Ok(v) => {
-            let drift = percent_of(v, total).unwrap_or(Decimal::ZERO) - dec(t);
+            let actual = percent_of(v, total).unwrap_or(Decimal::ZERO);
+            let drift = actual.saturating_sub(dec(t));
             row.status = if drift.abs() <= dec(tol) {
                 "within_band"
             } else if drift < Decimal::ZERO {
@@ -863,7 +868,8 @@ fn class_row(
             }
             .to_string();
             row.drift_points = Some(pct(drift));
-            row.amount_to_target = Some(money(total * dec(t) / dec(100.0) - v));
+            let target = total.saturating_mul(dec(t)) / Decimal::ONE_HUNDRED;
+            row.amount_to_target = Some(money(target.saturating_sub(v)));
         }
     }
     row
@@ -971,12 +977,9 @@ pub fn check_policy_with(
     // Share of the priced positions only (what the priced part alone says).
     let priced_only = |v: Decimal| percent_of(v, alloc.total).map_or(0.0, pct);
     let class_priced = |class: &str| -> Decimal {
-        portfolio
-            .positions
-            .iter()
-            .filter(|p| p.get_asset_class().eq_ignore_ascii_case(class))
-            .filter_map(value_base)
-            .sum()
+        let positions = portfolio.positions.iter();
+        let of_class = positions.filter(|p| p.get_asset_class().eq_ignore_ascii_case(class));
+        sum(of_class.filter_map(value_base))
     };
     let range_detail = |c: &ClassAllocation| {
         json!({ "actualPercentMin": c.actual_percent_min, "actualPercentMax": c.actual_percent_max,
@@ -1089,12 +1092,8 @@ pub fn check_policy_with(
     let partial = !alloc.complete && !alloc.immaterial;
     let mut possible: Vec<serde_json::Value> = Vec::new();
     if let Some(min) = c.minimum_cash_amount {
-        let cash: Decimal = portfolio
-            .positions
-            .iter()
-            .filter(|p| p.is_cash())
-            .map(PortfolioPosition::balance_dec)
-            .sum();
+        let cash = portfolio.positions.iter().filter(|p| p.is_cash());
+        let cash = sum(cash.map(PortfolioPosition::balance_dec));
         let passed = cash >= dec(min);
         checks.push(ConstraintCheckRow {
             code: "cash_below_minimum_amount".into(),
@@ -1397,7 +1396,14 @@ pub fn transactions(
             let sell = pur.quantity < Decimal::ZERO;
             let q = pur.quantity.abs();
             let fees = pur.fees.unwrap_or(Decimal::ZERO);
-            let amount = price.map(|pr| if sell { q * pr - fees } else { q * pr + fees });
+            let amount = price.map(|pr| {
+                let gross = q.saturating_mul(pr);
+                if sell {
+                    gross.saturating_sub(fees)
+                } else {
+                    gross.saturating_add(fees)
+                }
+            });
             let same_ccy = currency
                 .as_deref()
                 .is_some_and(|c| c.eq_ignore_ascii_case(base));
