@@ -7,7 +7,6 @@ use crate::portfolio::Portfolio;
 use eyre::{Result, WrapErr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -146,6 +145,20 @@ pub struct SkippedLine {
 /// `valueBase` (rounding to cents per position).
 pub const TOTAL_TOLERANCE: f64 = 0.05;
 
+/// One line as a snapshot with a strict date, else why not and its date.
+fn parse_line(l: &str) -> Result<Snapshot, (&'static str, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(l).map_err(|_| ("bad_json", None))?;
+    let date = v.get("date").and_then(|d| d.as_str()).map(String::from);
+    let total_is_null = v.get("totalBase").is_some_and(|t| t.is_null());
+    match serde_json::from_value::<Snapshot>(v) {
+        Ok(s) if strict_date(&s.date).is_some() => Ok(s),
+        Ok(_) => Err(("bad_date", date)),
+        Err(_) if total_is_null => Err(("total_base_null", date)),
+        Err(_) if date.as_deref().and_then(strict_date).is_none() => Err(("bad_date", date)),
+        Err(_) => Err(("incomplete_line", date)),
+    }
+}
+
 /// Parse every line; lines that are not a snapshot with a strict date are
 /// returned as skipped. No plausibility checks (see [`validate`]).
 fn parse(text: &str) -> (Vec<(usize, Snapshot)>, Vec<SkippedLine>) {
@@ -156,22 +169,9 @@ fn parse(text: &str) -> (Vec<(usize, Snapshot)>, Vec<SkippedLine>) {
             continue;
         }
         let line = i + 1;
-        let skip = |reason, date: Option<String>| SkippedLine { line, reason, date };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
-            bad.push(skip("bad_json", None));
-            continue;
-        };
-        let date = v.get("date").and_then(|d| d.as_str()).map(String::from);
-        match serde_json::from_value::<Snapshot>(v.clone()) {
-            Ok(s) if strict_date(&s.date).is_some() => ok.push((line, s)),
-            Ok(_) => bad.push(skip("bad_date", date)),
-            Err(_) if v.get("totalBase").is_some_and(|t| t.is_null()) => {
-                bad.push(skip("total_base_null", date));
-            }
-            Err(_) if date.as_deref().and_then(strict_date).is_none() => {
-                bad.push(skip("bad_date", date));
-            }
-            Err(_) => bad.push(skip("incomplete_line", date)),
+        match parse_line(l) {
+            Ok(s) => ok.push((line, s)),
+            Err((reason, date)) => bad.push(SkippedLine { line, reason, date }),
         }
     }
     (ok, bad)
@@ -209,10 +209,11 @@ fn sort_dedup(mut out: Vec<Snapshot>) -> Vec<Snapshot> {
 /// skipped lines: unreadable (bad JSON, a missing field such as a null
 /// `totalBase`, a non-strict date) or implausible ([`validate`]).
 pub fn read(path: &Path) -> (Vec<Snapshot>, Vec<SkippedLine>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(bytes) = std::fs::read(path) else {
         return (Vec::new(), Vec::new());
     };
-    let (parsed, mut bad) = parse(&text);
+    // Lossy: a damaged byte costs its own line at most, not the history.
+    let (parsed, mut bad) = parse(&String::from_utf8_lossy(&bytes));
     let mut out = Vec::new();
     for (line, s) in parsed {
         match validate(&s) {
@@ -296,6 +297,10 @@ pub fn round2(v: f64) -> f64 {
 
 /// Insert or replace the snapshot for its date and rewrite the file
 /// atomically (temp file in the same dir, fsync, rename, dir fsync), mode 0600.
+///
+/// Every other line is kept byte for byte, also those [`read`] skips
+/// (damaged, or written by another version): this file is the only copy of
+/// the history. For the same reason a file that cannot be read is an error.
 pub fn upsert(path: &Path, snap: &Snapshot) -> Result<Upsert> {
     let dir = path
         .parent()
@@ -319,43 +324,33 @@ pub fn upsert(path: &Path, snap: &Snapshot) -> Result<Upsert> {
             let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
         }
     }
-    // Keep implausible lines as they are (they are only skipped on read).
-    let mut all = sort_dedup(
-        std::fs::read_to_string(path)
-            .map(|t| parse(&t).0.into_iter().map(|(_, s)| s).collect())
-            .unwrap_or_default(),
-    );
-    if !snap.complete && all.iter().any(|s| s.date == snap.date && s.complete) {
+    let existing = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).wrap_err("cannot read the snapshot history"),
+    };
+    let mut body = Vec::with_capacity(existing.len());
+    // The last line for a day is the one that counts, as in `read`.
+    let mut replaced = None;
+    for line in existing.split(|b| *b == b'\n') {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let parsed = parse_line(&String::from_utf8_lossy(line)).ok();
+        if let Some(same_day) = parsed.filter(|s| s.date == snap.date) {
+            replaced = Some(same_day);
+            continue;
+        }
+        body.extend_from_slice(line);
+        body.push(b'\n');
+    }
+    if !snap.complete && replaced.is_some_and(|s| s.complete) {
         return Ok(Upsert::KeptComplete);
     }
-    all.retain(|s| s.date != snap.date);
-    all.push(snap.clone());
-    all.sort_by(|a, b| a.date.cmp(&b.date));
-    let mut body = String::new();
-    for s in &all {
-        body.push_str(&serde_json::to_string(s)?);
-        body.push('\n');
-    }
-    let tmp = dir.join(format!(".snapshots.jsonl.tmp-{}", std::process::id()));
-    {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts
-            .open(&tmp)
-            .wrap_err("cannot create the snapshot temp file")?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e).wrap_err("cannot replace the snapshot file");
-    }
-    crate::services::atomic_write::sync_parent_dir(path);
+    serde_json::to_writer(&mut body, snap)?;
+    body.push(b'\n');
+    crate::services::atomic_write::write_atomic_private(path, &body)
+        .wrap_err("cannot write the snapshot file")?;
     Ok(Upsert::Written)
 }
 
@@ -649,18 +644,35 @@ mod tests {
         assert_eq!(err.to_string(), "bad snapshot path");
     }
 
-    /// A failed rename reports the error and leaves no temp file behind.
+    /// Lines `read` skips are still history: a cut-off write, a stray byte
+    /// or another version's format stays in the file, byte for byte.
     #[test]
-    fn upsert_cleans_up_when_the_rename_fails() {
+    fn upsert_keeps_lines_it_cannot_read() {
         let dir = tempfile::tempdir().unwrap();
         let path = snapshots_path(dir.path(), "main");
-        // A non-empty directory where the file should go cannot be replaced.
+        upsert(&path, &snap("2026-01-01", 1.0)).unwrap();
+        let mut before = std::fs::read(&path).unwrap();
+        before.extend_from_slice(b"{\"date\":\"2026-01-02\",\"baseCur\n\xff\n");
+        before.extend_from_slice(b"{\"date\":\"2026-01-03\",\"future\":true}\n");
+        std::fs::write(&path, &before).unwrap();
+        let (all, bad) = read(&path);
+        assert_eq!((all.len(), bad.len()), (1, 3));
+
+        upsert(&path, &snap("2026-01-04", 2.0)).unwrap();
+        let after = std::fs::read(&path).unwrap();
+        assert!(after.starts_with(&before));
+        let (all, bad) = read(&path);
+        assert_eq!((all.len(), bad.len()), (2, 3));
+    }
+
+    /// An unreadable history is an error, never an empty one to overwrite.
+    #[test]
+    fn upsert_fails_when_the_history_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = snapshots_path(dir.path(), "main");
         std::fs::create_dir_all(path.join("occupied")).unwrap();
         let err = upsert(&path, &snap("2026-01-01", 1.0)).unwrap_err();
-        assert!(
-            format!("{err:#}").contains("cannot replace the snapshot file"),
-            "{err:#}"
-        );
+        assert_eq!(err.to_string(), "cannot read the snapshot history");
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name())
