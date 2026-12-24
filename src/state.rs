@@ -30,7 +30,6 @@ use crate::{
     },
     load_portfolio_file,
     policy::{AllocationTarget, Constraints, Policy, RiskProfile},
-    positions_to_string,
     report::generate_markdown_report,
     review::Review,
     simulate::{simulate_rebalance, RebalanceSimulation},
@@ -337,11 +336,7 @@ impl AppState {
         // older version on disk.
         let mut guard = self.positions_json.write().await;
         // Give legacy positions stable ids on first write.
-        if let Ok(mut positions) = serde_json::from_str::<Vec<PortfolioPosition>>(&guard) {
-            if crate::position::ensure_position_ids(&mut positions) {
-                *guard = positions_to_string(&positions)?;
-            }
-        }
+        *guard = with_position_ids(std::mem::take(&mut *guard));
         // Atomic replace + one backup: a crash must not leave the portfolio
         // file truncated or empty.
         write_atomic_with_backup(Path::new(&path), guard.as_bytes())
@@ -501,17 +496,13 @@ impl AppState {
             previous_close: None,
         };
 
-        let idx;
         let dto;
         {
             let mut json = self.positions_json.write().await;
-            let mut positions: Vec<PortfolioPosition> = serde_json::from_str(&json)
-                .wrap_err("failed to parse current positions for update")?;
-            positions.push(position);
-            crate::position::ensure_position_ids(&mut positions);
-            *json = positions_to_string(&positions)?;
-            idx = positions.len() - 1;
-            dto = position_to_dto(idx, &positions[idx]);
+            let (mut raw, positions) = parse_for_update(&json)?;
+            raw.push(serde_json::to_value(&position)?);
+            *json = serde_json::to_string_pretty(&raw)?;
+            dto = position_to_dto(positions.len(), &position);
         }
         self.invalidate_portfolio_cache().await;
         Ok(dto)
@@ -535,14 +526,13 @@ impl AppState {
         let dto;
         {
             let mut json = self.positions_json.write().await;
-            let mut positions: Vec<PortfolioPosition> = serde_json::from_str(&json)
-                .wrap_err("failed to parse current positions for update")?;
+            let (mut raw, positions) = parse_for_update(&json)?;
 
             let Some(id) = key.index_in(&positions) else {
                 bail!("position not found");
             };
 
-            let position = &mut positions[id];
+            let mut position = positions[id].clone();
             if let Some(name) = req.name {
                 position.name = Some(name);
             }
@@ -568,9 +558,11 @@ impl AppState {
                     .collect();
             }
 
-            crate::position::ensure_position_ids(&mut positions);
-            *json = positions_to_string(&positions)?;
-            dto = position_to_dto(id, &positions[id]);
+            let before = serde_json::to_value(&positions[id])?;
+            let after = serde_json::to_value(&position)?;
+            apply_changes(&mut raw[id], &before, &after);
+            *json = serde_json::to_string_pretty(&raw)?;
+            dto = position_to_dto(id, &position);
         }
         self.invalidate_portfolio_cache().await;
         Ok(dto)
@@ -584,16 +576,14 @@ impl AppState {
     pub async fn delete_position_by_key(&self, key: &PositionKey) -> Result<()> {
         {
             let mut json = self.positions_json.write().await;
-            let mut positions: Vec<PortfolioPosition> = serde_json::from_str(&json)
-                .wrap_err("failed to parse current positions for update")?;
+            let (mut raw, positions) = parse_for_update(&json)?;
 
             let Some(id) = key.index_in(&positions) else {
                 bail!("position not found");
             };
 
-            positions.remove(id);
-            crate::position::ensure_position_ids(&mut positions);
-            *json = positions_to_string(&positions)?;
+            raw.remove(id);
+            *json = serde_json::to_string_pretty(&raw)?;
         }
         self.invalidate_portfolio_cache().await;
         Ok(())
@@ -1044,6 +1034,60 @@ impl PositionKey {
             Self::Id(id) => positions.iter().position(|p| p.id() == Some(id.as_str())),
         }
     }
+}
+
+/// The positions as written and as parsed, in the same order and all with
+/// ids. Edits go into the written form, so fields this app does not know
+/// (notes, broker data) survive.
+fn parse_for_update(json: &str) -> Result<(Vec<Value>, Vec<PortfolioPosition>)> {
+    const CONTEXT: &str = "failed to parse current positions for update";
+    let json = with_position_ids(json.to_string());
+    let positions = serde_json::from_str(&json).wrap_err(CONTEXT)?;
+    let raw = serde_json::from_str(&json).wrap_err(CONTEXT)?;
+    Ok((raw, positions))
+}
+
+/// Write the fields that differ between `before` and `after` (serialized
+/// positions) into `raw`, the position as written in the file.
+fn apply_changes(raw: &mut Value, before: &Value, after: &Value) {
+    for (key, value) in after.as_object().into_iter().flatten() {
+        if before.get(key) == Some(value) {
+            continue;
+        }
+        raw[key] = match value.as_array() {
+            Some(purchases) => {
+                let list = |v: &Value| v[key].as_array().cloned().unwrap_or_default();
+                merge_purchases(&list(raw), &list(before), purchases)
+            }
+            None => value.clone(),
+        };
+    }
+}
+
+/// `after` with the unknown fields of the purchases it came from: the
+/// unchanged purchase it equals, else (an edit in place, so the number of
+/// purchases is the same) the one at its index.
+fn merge_purchases(raw: &[Value], before: &[Value], after: &[Value]) -> Value {
+    let edited_in_place = before.len() == after.len();
+    let source = |i: usize, purchase: &Value| {
+        let same_index = before.get(i) == Some(purchase);
+        let unchanged = || before.iter().position(|b| b == purchase);
+        same_index
+            .then_some(i)
+            .or_else(unchanged)
+            .or(edited_in_place.then_some(i))
+    };
+    after
+        .iter()
+        .enumerate()
+        .map(|(i, purchase)| {
+            let mut merged = source(i, purchase)
+                .and_then(|i| raw.get(i)?.as_object().cloned())
+                .unwrap_or_default();
+            merged.extend(purchase.as_object().cloned().unwrap_or_default());
+            Value::Object(merged)
+        })
+        .collect()
 }
 
 /// `json` with the names `portfolio` fetched for positions that have none,
@@ -1753,6 +1797,78 @@ mod tests {
         assert_eq!(state.currency().await, "USD");
         assert!(state.portfolio_cache.read().await.is_none());
         assert!(state.portfolio().await.positions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_unknown_fields_survive_edits_and_saves() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("positions.json");
+        std::fs::write(
+            &path,
+            r#"[{"Name": "Fund", "Ticker": "FAKE", "AssetClass": "Stocks", "Amount": 3, "Notes": "keep",
+                 "Purchases": [{"Date": "2025-01-02", "Quantity": 1, "Broker": "A"},
+                               {"Date": "2025-01-03", "Quantity": 2, "Price": 5, "Broker": "B"}]},
+                {"Name": "Cash", "AssetClass": "Cash", "Amount": 1, "Iban": "keep too"}]"#,
+        )
+        .unwrap();
+        let state = offline_state();
+        state.load_file(path.to_str().unwrap()).await.unwrap();
+        let read = || -> Vec<Value> {
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
+        };
+        let brokers = |position: &Value| -> Vec<Option<String>> {
+            let purchases = position["Purchases"].as_array().unwrap();
+            let broker = |p: &Value| p["Broker"].as_str().map(String::from);
+            purchases.iter().map(broker).collect()
+        };
+        let purchase = |date: &str, quantity, price| CreatePurchaseRequest {
+            date: Some(date.to_string()),
+            quantity,
+            price,
+            fees: None,
+        };
+        let update = |purchases| UpdatePositionRequest {
+            purchases: Some(purchases),
+            ..Default::default()
+        };
+
+        // An edited price keeps the purchase's other fields.
+        let edited = vec![
+            purchase("2025-01-02", 1.0, None),
+            purchase("2025-01-03", 2.0, Some(6.0)),
+        ];
+        state.update_position(0, update(edited)).await.unwrap();
+        state.save().await.unwrap();
+        let saved = read();
+        assert_eq!(saved[0]["Notes"], "keep");
+        assert_eq!(saved[1]["Iban"], "keep too");
+        assert_eq!(saved[0]["Purchases"][1]["Price"], 6.0);
+        assert_eq!(brokers(&saved[0]), [Some("A".into()), Some("B".into())]);
+
+        // One removed, one added: the kept one is matched by its content.
+        let replaced = vec![
+            purchase("2025-01-03", 2.0, Some(6.0)),
+            purchase("2025-02-01", 9.0, None),
+            purchase("2025-02-02", 9.0, None),
+        ];
+        state.update_position(0, update(replaced)).await.unwrap();
+        state.add_position(cash_request(5.0)).await.unwrap();
+        state.delete_position(1).await.unwrap();
+        state.save().await.unwrap();
+        let saved = read();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0]["Notes"], "keep");
+        assert_eq!(brokers(&saved[0]), [Some("B".into()), None, None]);
+    }
+
+    fn cash_request(amount: f64) -> CreatePositionRequest {
+        CreatePositionRequest {
+            name: Some("Cash".to_string()),
+            ticker: None,
+            asset_class: "Cash".to_string(),
+            amount,
+            purchases: vec![],
+        }
     }
 
     /// An edit made while quotes were loading used to be undone by the
