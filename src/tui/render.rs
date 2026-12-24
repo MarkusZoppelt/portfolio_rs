@@ -277,7 +277,7 @@ fn render_purchase_list(f: &mut Frame, area: Rect, app: &App) {
     {
         let date = purchase.date.as_deref().unwrap_or("No date");
         let price = purchase.effective_price().unwrap_or(Decimal::ZERO);
-        let total = to_f64(purchase.quantity * price);
+        let total = to_f64(purchase.quantity.saturating_mul(price));
         let quantity = to_f64(purchase.quantity);
         let price = to_f64(price);
 

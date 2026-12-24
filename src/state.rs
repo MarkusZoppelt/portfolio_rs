@@ -423,7 +423,7 @@ impl AppState {
             .map(|(asset_class, percent)| AllocationItemDto {
                 asset_class,
                 percent,
-                value: to_f64(total * dec(percent) / Decimal::ONE_HUNDRED),
+                value: to_f64(total.saturating_mul(dec(percent)) / Decimal::ONE_HUNDRED),
             })
             .collect();
         items.sort_by(|a, b| b.percent.partial_cmp(&a.percent).unwrap_or(Ordering::Equal));

@@ -319,7 +319,8 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
                 .last_known(&ticker)
                 .and_then(|(p, c)| Some((dec(p), c?)))
         };
-        let from_last = last.and_then(|(price, ccy)| Some(price * qty * fx_for(&ccy)?));
+        let from_last = last
+            .and_then(|(price, ccy)| Some(price.saturating_mul(qty).saturating_mul(fx_for(&ccy)?)));
         // A cached last price (never served as current: past max-age or the
         // fallback is disabled) is an assumption; remember its as-of.
         let assumed = (!position.has_native_price()).then(|| {
@@ -356,7 +357,7 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
                 let est = position
                     .average_cost_dec()
                     .zip(fx)
-                    .map(|(cost, fx)| cost * qty * fx)
+                    .map(|(cost, fx)| cost.saturating_mul(qty).saturating_mul(fx))
                     .filter(|v| *v > crate::money::Decimal::ZERO)
                     .map(|v| (v, basis));
                 position.runtime.estimate_current_fx = foreign && est.is_some();

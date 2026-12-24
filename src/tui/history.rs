@@ -29,7 +29,7 @@ pub(super) fn get_historic_portfolio_data(
             let date = parse_purchase_date(purchase.date.as_deref()?)?;
             let price = purchase.effective_price()?;
             let invested = (price > Decimal::ZERO && purchase.quantity > Decimal::ZERO)
-                .then(|| to_f64(purchase.quantity * price * fx))?;
+                .then(|| to_f64(purchase.quantity.saturating_mul(price).saturating_mul(fx)))?;
             // A product that underflows to zero adds nothing to the curve.
             (invested > 0.0).then_some((date, invested))
         })
@@ -144,7 +144,7 @@ pub(super) async fn compute_weekly_series_batch<L: LiveData>(
         if let Some(ticker) = position.get_ticker() {
             tickers.push(ticker);
             holdings.push(Holding {
-                amount: to_f64(position.quantity_dec() * position.fx_factor_dec()),
+                amount: to_f64(position.value_at(Decimal::ONE)),
                 spot: position.market_price(),
             });
         } else {

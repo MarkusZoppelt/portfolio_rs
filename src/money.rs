@@ -4,6 +4,10 @@
 //! [`Decimal`] at the start of a calculation and back to `f64` only at that
 //! boundary, so sums and products of prices, quantities and FX rates do not
 //! accumulate binary floating-point error.
+//!
+//! The `Decimal` operators and `Iterator::sum` panic on overflow, which one
+//! absurd number in a file would be enough to cause. Use the `saturating_*`
+//! methods and [`sum`] instead; [`div`] returns `None`.
 
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 pub use rust_decimal::Decimal;
@@ -28,6 +32,13 @@ pub fn to_f64(value: Decimal) -> f64 {
     value.to_f64().unwrap_or(0.0)
 }
 
+/// Sum that stops at the largest [`Decimal`] instead of panicking.
+pub fn sum(values: impl IntoIterator<Item = Decimal>) -> Decimal {
+    values
+        .into_iter()
+        .fold(Decimal::ZERO, Decimal::saturating_add)
+}
+
 /// `a / b`, or `None` when `b` is zero or the result overflows.
 pub fn div(a: Decimal, b: Decimal) -> Option<Decimal> {
     a.checked_div(b)
@@ -38,7 +49,7 @@ pub fn percent_change(current: Decimal, base: Decimal) -> Option<Decimal> {
     if base <= Decimal::ZERO {
         return None;
     }
-    div(current - base, base).map(|r| r * Decimal::ONE_HUNDRED)
+    div(current.saturating_sub(base), base).map(|r| r.saturating_mul(Decimal::ONE_HUNDRED))
 }
 
 /// `part / whole * 100`; `None` unless `whole > 0`.
@@ -46,7 +57,7 @@ pub fn percent_of(part: Decimal, whole: Decimal) -> Option<Decimal> {
     if whole <= Decimal::ZERO {
         return None;
     }
-    div(part * Decimal::ONE_HUNDRED, whole)
+    div(part.saturating_mul(Decimal::ONE_HUNDRED), whole)
 }
 
 #[cfg(test)]
@@ -55,11 +66,22 @@ mod tests {
 
     #[test]
     fn decimal_sums_are_exact() {
-        let total: Decimal = [0.1, 0.2].into_iter().map(dec).sum();
+        let total = sum([0.1, 0.2].map(dec));
         assert_eq!(total, dec(0.3));
         assert_eq!(to_f64(total), 0.3);
         // The f64 sum is not.
         assert_ne!(0.1_f64 + 0.2, 0.3);
+    }
+
+    #[test]
+    fn overflow_saturates() {
+        assert_eq!(sum([Decimal::MAX, Decimal::MAX]), Decimal::MAX);
+        assert_eq!(percent_change(Decimal::MAX, dec(0.5)), None);
+        assert_eq!(
+            percent_change(Decimal::MAX, Decimal::ONE),
+            Some(Decimal::MAX)
+        );
+        assert_eq!(percent_of(Decimal::MAX, dec(0.5)), None);
     }
 
     #[test]
