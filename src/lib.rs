@@ -76,3 +76,18 @@ pub fn config_path() -> Result<String> {
 pub fn positions_to_string(positions: &[PortfolioPosition]) -> Result<String> {
     serde_json::to_string_pretty(positions).wrap_err("failed to serialize positions")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn positions_round_trip_through_json() {
+        let json = r#"[{"Id":"pos_a","Name":"Cash","AssetClass":"Cash","Amount":1.5}]"#;
+        let written = positions_to_string(&position::from_string(json).unwrap()).unwrap();
+        let positions = position::from_string(&written).unwrap();
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].id(), Some("pos_a"));
+        assert_eq!(positions[0].get_amount(), 1.5);
+    }
+}
