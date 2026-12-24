@@ -1,4 +1,4 @@
-use eyre::{Result, WrapErr};
+use eyre::{bail, Result, WrapErr};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{Display, Formatter},
@@ -216,6 +216,38 @@ impl Policy {
     }
 
     pub fn validate(&self) -> Result<()> {
+        // NaN passes every comparison below, and would switch a check off.
+        let usable = |v: f64| v >= 0.0 && v.is_finite();
+        let mut classes = std::collections::HashSet::new();
+        for allocation in &self.allocations {
+            let class = &allocation.asset_class;
+            if allocation.target_percent < 0.0 {
+                bail!("allocation target for '{class}' cannot be negative");
+            }
+            if !usable(allocation.target_percent) {
+                bail!("allocation target for '{class}' must be a number");
+            }
+            if !allocation.tolerance_percent.is_none_or(usable) {
+                bail!("tolerance for '{class}' must be a number of at least 0");
+            }
+            if !classes.insert(class.to_lowercase()) {
+                bail!("asset class '{class}' has more than one allocation target");
+            }
+        }
+        let c = &self.constraints;
+        for (name, value) in [
+            ("minimum_cash_amount", c.minimum_cash_amount),
+            (
+                "single_position_limit_percent",
+                c.single_position_limit_percent,
+            ),
+            ("asset_class_limit_percent", c.asset_class_limit_percent),
+        ] {
+            if !value.is_none_or(usable) {
+                bail!("constraint {name} must be a number of at least 0");
+            }
+        }
+
         // Allow small rounding slack (e.g. 33.4 + 33.3 + 33.3).
         const ALLOCATION_SUM_TOLERANCE: f64 = 0.01;
         let total: f64 = self.allocations.iter().map(|a| a.target_percent).sum();
@@ -224,15 +256,6 @@ impl Policy {
                 "policy allocation targets must sum to 100%, got {:.2}%",
                 total
             ));
-        }
-
-        for allocation in &self.allocations {
-            if allocation.target_percent < 0.0 {
-                return Err(eyre::eyre!(
-                    "allocation target for '{}' cannot be negative",
-                    allocation.asset_class
-                ));
-            }
         }
 
         Ok(())
@@ -309,6 +332,43 @@ tolerance_percent = 3.0
         assert_eq!(policy.risk_profile, RiskProfile::Moderate);
         assert_eq!(policy.constraints.minimum_cash_months, Some(6));
         assert_eq!(policy.allocations.len(), 5);
+    }
+
+    #[test]
+    fn test_policy_validation_rejects_unusable_values() {
+        let error = |change: fn(&mut Policy)| {
+            let mut policy = default_balanced_growth_policy();
+            change(&mut policy);
+            policy.validate().unwrap_err().to_string()
+        };
+        for (message, expected) in [
+            (
+                error(|p| p.allocations[0].target_percent = f64::NAN),
+                "allocation target for 'Stocks' must be a number",
+            ),
+            (
+                error(|p| p.allocations[0].target_percent = -5.0),
+                "allocation target for 'Stocks' cannot be negative",
+            ),
+            (
+                error(|p| p.allocations[1].tolerance_percent = Some(-1.0)),
+                "tolerance for 'Bonds' must be a number of at least 0",
+            ),
+            (
+                error(|p| p.allocations[1].asset_class = "stocks".to_string()),
+                "asset class 'stocks' has more than one allocation target",
+            ),
+            (
+                error(|p| p.constraints.minimum_cash_amount = Some(f64::INFINITY)),
+                "constraint minimum_cash_amount must be a number of at least 0",
+            ),
+            (
+                error(|p| p.constraints.asset_class_limit_percent = Some(-1.0)),
+                "constraint asset_class_limit_percent must be a number of at least 0",
+            ),
+        ] {
+            assert_eq!(message, expected);
+        }
     }
 
     #[test]
