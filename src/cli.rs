@@ -97,6 +97,7 @@ pub fn build_cli() -> Command {
             Run 'portfolio_rs --help' for all commands."
         )
         .author("Markus Zoppelt")
+        .version(env!("CARGO_PKG_VERSION"))
         .arg(file_arg())
         .arg(
             arg!(--tab <TAB> "Tab to open at start")
