@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::money::{dec, to_f64, Decimal};
 use crate::policy::Policy;
-use crate::portfolio::Portfolio;
+use crate::portfolio::{class_percent, Portfolio};
 
 /// The result of simulating rebalancing scenarios for a portfolio.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,10 +71,7 @@ pub fn simulate_rebalance(
     let cash_impact = 0.0;
 
     for target in &policy.allocations {
-        let actual_percent = actual_allocation
-            .get(&target.asset_class)
-            .copied()
-            .unwrap_or(0.0);
+        let actual_percent = class_percent(&actual_allocation, &target.asset_class);
         let drift = actual_percent - target.target_percent;
 
         if drift.abs() > 0.5 {
@@ -105,10 +102,7 @@ pub fn simulate_rebalance(
     // Scenario 2: Conservative partial rebalance
     let mut trades = Vec::new();
     for target in &policy.allocations {
-        let actual_percent = actual_allocation
-            .get(&target.asset_class)
-            .copied()
-            .unwrap_or(0.0);
+        let actual_percent = class_percent(&actual_allocation, &target.asset_class);
         let drift = actual_percent - target.target_percent;
         let tolerance = target.tolerance_percent.unwrap_or(5.0);
 
@@ -234,6 +228,24 @@ mod tests {
                 target("Gold", 0.0, None),
             ],
         }
+    }
+
+    /// `stocks` in the file and `Stocks` in the policy used to be 0% held,
+    /// with a suggestion to buy more.
+    #[test]
+    fn test_classes_on_target_in_another_case_need_no_trades() {
+        let mut portfolio = Portfolio::new();
+        for class in ["stocks", "cash"] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                None,
+                class,
+                500.0,
+                0.0,
+                PriceStatus::Live,
+            ));
+        }
+        let sim = simulate_rebalance(&portfolio, &half_half_policy(), "EUR");
+        assert!(sim.scenarios.iter().all(|s| s.trades.is_empty()));
     }
 
     fn portfolio(stocks: f64, cash: f64) -> Portfolio {

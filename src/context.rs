@@ -184,7 +184,8 @@ impl PortfolioContext {
             .unwrap_or(SINGLE_POSITION_CONCENTRATION_THRESHOLD);
         let breakdown = portfolio.value_breakdown();
         let total = breakdown.total;
-        let mut allocation: HashMap<String, (Option<Decimal>, usize)> = HashMap::new();
+        // By lowercase class: the first spelling used, value and count.
+        let mut allocation: HashMap<String, (String, Option<Decimal>, usize)> = HashMap::new();
         let mut positions = Vec::new();
         let mut data_quality_flags = Vec::new();
 
@@ -195,13 +196,13 @@ impl PortfolioContext {
             let is_cash = position.is_cash();
 
             let allocation_entry = allocation
-                .entry(asset_class.clone())
-                .or_insert((Some(Decimal::ZERO), 0));
-            allocation_entry.0 = match (allocation_entry.0, value_dec) {
+                .entry(asset_class.to_lowercase())
+                .or_insert_with(|| (asset_class.clone(), Some(Decimal::ZERO), 0));
+            allocation_entry.1 = match (allocation_entry.1, value_dec) {
                 (Some(sum), Some(v)) => Some(sum + v),
                 _ => None,
             };
-            allocation_entry.1 += 1;
+            allocation_entry.2 += 1;
 
             if position.get_ticker().is_some()
                 && position.price_currency().is_some()
@@ -280,12 +281,12 @@ impl PortfolioContext {
 
         let mut allocation = allocation
             .into_iter()
-            .map(|(asset_class, (value, position_count))| {
+            .map(|(key, (asset_class, value, position_count))| {
                 // Same rounded figures the position rows report. A class with an
                 // unpriced position keeps a null value (not a partial sum).
                 let parts: Vec<f64> = positions
                     .iter()
-                    .filter(|p| p.asset_class == asset_class)
+                    .filter(|p| p.asset_class.to_lowercase() == key)
                     .filter_map(|p| p.value)
                     .collect();
                 AllocationContext {
@@ -693,6 +694,26 @@ mod tests {
         );
         assert!(md.contains("- Positions: 0\n"), "{md}");
         assert!(!md.contains("Largest Position"), "{md}");
+    }
+
+    #[test]
+    fn test_allocation_merges_spellings_of_a_class() {
+        let mut portfolio = Portfolio::new();
+        for amount in [("stocks", 60.0), ("Stocks", 40.0)] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                None,
+                amount.0,
+                amount.1,
+                0.0,
+                PriceStatus::Live,
+            ));
+        }
+        let context = PortfolioContext::from_portfolio(&portfolio, "EUR", "Connected");
+        assert_eq!(context.allocation.len(), 1);
+        let row = &context.allocation[0];
+        assert_eq!(row.asset_class, "stocks");
+        assert_eq!((row.value, row.percent), (Some(100.0), Some(100.0)));
+        assert_eq!(row.position_count, 2);
     }
 
     #[test]
