@@ -6,7 +6,7 @@
 //! `position.rs` (caching, fallback and parsing), which is tested offline.
 //! The network tests for these calls are `#[ignore]`d below.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use time::OffsetDateTime;
@@ -14,19 +14,30 @@ use yahoo_finance_api as yahoo;
 
 use crate::services::quotes::{DailyBar, Quote, QuoteError};
 
+/// The process-wide client. Building one loads the TLS roots (milliseconds),
+/// and a shared one keeps its connections open between requests.
+pub(crate) fn connector() -> Result<&'static yahoo::YahooConnector, yahoo::YahooError> {
+    static CONNECTOR: OnceLock<yahoo::YahooConnector> = OnceLock::new();
+    if let Some(connector) = CONNECTOR.get() {
+        return Ok(connector);
+    }
+    let connector = yahoo::YahooConnector::new()?;
+    Ok(CONNECTOR.get_or_init(|| connector))
+}
+
 fn provider_error(e: yahoo::YahooError) -> QuoteError {
     QuoteError::Provider(e.to_string())
 }
 
 /// Latest quote, falling back to the last good response.
 pub(crate) async fn yahoo_latest(symbol: &str) -> Result<Quote, QuoteError> {
-    let connector = yahoo::YahooConnector::new().map_err(provider_error)?;
+    let connector = connector().map_err(provider_error)?;
     super::latest_from(symbol, connector.get_latest_quotes(symbol, "1d").await)
 }
 
 /// Previous close from the last 7 days, falling back to the last good one.
 pub(crate) async fn yahoo_previous_close(symbol: &str) -> Result<f64, QuoteError> {
-    let connector = yahoo::YahooConnector::new().map_err(provider_error)?;
+    let connector = connector().map_err(provider_error)?;
     let end = OffsetDateTime::now_utc();
     let start = end - time::Duration::days(7);
     let fetched = connector.get_quote_history(symbol, start, end).await;
@@ -43,7 +54,7 @@ pub async fn get_historic_price(
     if let Some(history) = super::settled_history(ticker, from, to, Utc::now()) {
         return Ok(history);
     }
-    let connector = yahoo::YahooConnector::new()?;
+    let connector = connector()?;
     let (start, end) = super::offset_range(from, to);
     let fetched = connector.get_quote_history(ticker, start, end).await;
     super::history_from(ticker, from, to, fetched)
@@ -60,7 +71,7 @@ pub(crate) async fn yahoo_daily_bars(
 
 /// Short name of a ticker, falling back to the last good one.
 pub(crate) async fn yahoo_name(symbol: &str) -> Option<String> {
-    let connector = yahoo::YahooConnector::new().ok()?;
+    let connector = connector().ok()?;
     super::name_from(symbol, connector.search_ticker(symbol).await)
 }
 
