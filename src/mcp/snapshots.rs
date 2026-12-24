@@ -234,6 +234,7 @@ pub fn from_portfolio(portfolio: &Portfolio, base: &str, date: &str, stale: bool
     let (rows, _, _) =
         analytics::position_rows(portfolio, base, true, None, super::dto::SortBy::Name);
     let txs = analytics::transactions(portfolio, base, None);
+    let txs = super::performance::TxIndex::new(&txs);
     // Cash quantity is the account balance (`Amount`), not a purchase sum.
     let cash_qty: std::collections::HashMap<String, f64> = portfolio
         .positions
@@ -256,7 +257,7 @@ pub fn from_portfolio(portfolio: &Portfolio, base: &str, date: &str, stale: bool
             };
             SnapshotPosition {
                 ledger_base: (r.kind != "cash")
-                    .then(|| super::performance::ledger_to_date(&txs, &r.id, date, r.fx_rate))
+                    .then(|| txs.ledger_to_date(&r.id, date, r.fx_rate))
                     .flatten(),
                 position_id: r.id,
                 kind: r.kind,
