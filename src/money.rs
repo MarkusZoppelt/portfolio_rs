@@ -13,6 +13,16 @@ pub fn dec(value: f64) -> Decimal {
     Decimal::from_f64(value).unwrap_or(Decimal::ZERO)
 }
 
+/// Largest accepted quantity, price or amount: far above any real holding,
+/// and small enough for a [`Decimal`] with room for its fraction.
+pub const MAX_VALUE: f64 = 1e18;
+
+/// Whether `value` can be stored and read back: finite, at most
+/// [`MAX_VALUE`] in size, and not so small that it would become zero.
+pub fn is_storable(value: f64) -> bool {
+    value.abs() <= MAX_VALUE && (value == 0.0 || !dec(value).is_zero())
+}
+
 /// [`Decimal`] -> `f64`, for DTOs, display and other f64 boundaries.
 pub fn to_f64(value: Decimal) -> f64 {
     value.to_f64().unwrap_or(0.0)
@@ -50,6 +60,16 @@ mod tests {
         assert_eq!(to_f64(total), 0.3);
         // The f64 sum is not.
         assert_ne!(0.1_f64 + 0.2, 0.3);
+    }
+
+    #[test]
+    fn storable_values_survive_the_decimal_conversion() {
+        for ok in [0.0, -5.0, 1e-8, MAX_VALUE, -MAX_VALUE] {
+            assert!(is_storable(ok), "{ok}");
+        }
+        for bad in [f64::NAN, f64::INFINITY, 1.1e18, -1e30, 1e-30] {
+            assert!(!is_storable(bad), "{bad}");
+        }
     }
 
     #[test]
