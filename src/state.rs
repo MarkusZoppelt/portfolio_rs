@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use eyre::{bail, eyre, Result, WrapErr};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::RwLock;
 
 use crate::money::{dec, to_f64, Decimal};
@@ -226,11 +227,13 @@ impl AppState {
             return;
         }
         let portfolio = self.fetch_portfolio().await;
-        // Cache the enriched JSON (with names filled in from Yahoo) for saving.
-        // Positions always serialize; were it ever to fail, keep the text.
+        // Only add names to the positions as they are now: they may have been
+        // edited while the quotes were loading, so never write back a copy
+        // taken before the fetch.
         let mut positions_json = self.positions_json.write().await;
-        let loaded = positions_json.clone();
-        *positions_json = positions_to_string(&portfolio.positions).unwrap_or(loaded);
+        if let Some(named) = with_fetched_names(&positions_json, &portfolio) {
+            *positions_json = named;
+        }
     }
 
     /// Why the loaded positions JSON does not parse, or `None` when it does.
@@ -264,16 +267,29 @@ impl AppState {
     async fn fetch_portfolio(&self) -> Portfolio {
         let json = self.positions_json.read().await.clone();
         let currency = self.currency().await;
+        let quotes = Arc::new(self.quotes.clone());
         let (mut portfolio, status) =
-            create_live_portfolio_with(Arc::new(self.quotes.clone()), json, &currency, false).await;
+            create_live_portfolio_with(quotes, json.clone(), &currency, false).await;
         crate::position::mark_stale(&mut portfolio, self.stale_after_days);
         self.quotes.flush_cache();
         *self.network_status.write().await = status;
-        *self.portfolio_cache.write().await = Some(CachedPortfolio {
-            portfolio: portfolio.clone(),
-            fetched_at: Instant::now(),
-        });
+        self.cache_portfolio(&portfolio, &json, &currency).await;
         portfolio
+    }
+
+    /// Cache `portfolio`, valued from `json` in `currency`, unless either was
+    /// changed in the meantime: the edit already dropped the cache, and the
+    /// next read must see it.
+    async fn cache_portfolio(&self, portfolio: &Portfolio, json: &str, currency: &str) {
+        // Held until the cache is written, so an edit cannot slip in between.
+        let positions_json = self.positions_json.read().await;
+        let current_currency = self.currency.read().await;
+        if *positions_json == json && *current_currency == currency {
+            *self.portfolio_cache.write().await = Some(CachedPortfolio {
+                portfolio: portfolio.clone(),
+                fetched_at: Instant::now(),
+            });
+        }
     }
 
     /// Drop the cached portfolio so the next read re-fetches quotes.
@@ -317,19 +333,18 @@ impl AppState {
                 path
             );
         }
-        let json = {
-            let mut guard = self.positions_json.write().await;
-            // Give legacy positions stable ids on first write.
-            if let Ok(mut positions) = serde_json::from_str::<Vec<PortfolioPosition>>(&guard) {
-                if crate::position::ensure_position_ids(&mut positions) {
-                    *guard = positions_to_string(&positions)?;
-                }
+        // Held until the file is written, so concurrent saves cannot leave an
+        // older version on disk.
+        let mut guard = self.positions_json.write().await;
+        // Give legacy positions stable ids on first write.
+        if let Ok(mut positions) = serde_json::from_str::<Vec<PortfolioPosition>>(&guard) {
+            if crate::position::ensure_position_ids(&mut positions) {
+                *guard = positions_to_string(&positions)?;
             }
-            guard.clone()
-        };
+        }
         // Atomic replace + one backup: a crash must not leave the portfolio
         // file truncated or empty.
-        write_atomic_with_backup(Path::new(&path), json.as_bytes())
+        write_atomic_with_backup(Path::new(&path), guard.as_bytes())
             .wrap_err_with(|| format!("failed to write portfolio file: {path}"))?;
         Ok(())
     }
@@ -1031,6 +1046,30 @@ impl PositionKey {
     }
 }
 
+/// `json` with the names `portfolio` fetched for positions that have none,
+/// matched by id and ticker. `None` when there is nothing to add.
+fn with_fetched_names(json: &str, portfolio: &Portfolio) -> Option<String> {
+    let names: HashMap<(&str, &str), &str> = portfolio
+        .positions
+        .iter()
+        .filter_map(|p| Some(((p.id()?, p.get_ticker()?), p.get_name_option()?)))
+        .collect();
+    let mut values: Vec<Value> = serde_json::from_str(json).ok()?;
+    let mut changed = false;
+    for position in values.iter_mut().filter_map(Value::as_object_mut) {
+        let field = |key: &str| position.get(key).and_then(Value::as_str);
+        if field("Name").is_some() {
+            continue;
+        }
+        let key = field("Id").zip(field("Ticker"));
+        if let Some(name) = key.and_then(|key| names.get(&key)) {
+            position.insert("Name".to_string(), Value::from(*name));
+            changed = true;
+        }
+    }
+    changed.then(|| serde_json::to_string_pretty(&values).ok())?
+}
+
 /// Give positions without an `Id` one, so `pos_` lookups work before the
 /// first save. Unparsable JSON is returned unchanged (the loader reports it).
 fn with_position_ids(json: String) -> String {
@@ -1287,7 +1326,7 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let purchases = &saved[0]["Purchases"];
         assert!(purchases[0]["Price"].is_null(), "guessed price was saved");
-        assert_eq!(purchases[1]["Price"], serde_json::json!(50.0));
+        assert_eq!(purchases[1]["Price"].as_f64(), Some(50.0));
     }
 
     #[tokio::test]
@@ -1714,6 +1753,79 @@ mod tests {
         assert_eq!(state.currency().await, "USD");
         assert!(state.portfolio_cache.read().await.is_none());
         assert!(state.portfolio().await.positions.is_empty());
+    }
+
+    /// An edit made while quotes were loading used to be undone by the
+    /// refresh, and erased from the file by the next save.
+    #[tokio::test]
+    async fn test_refresh_results_never_undo_a_concurrent_edit() {
+        let state = offline_state();
+        state.set_positions_json(TWO_MANUAL.to_string()).await;
+        let before = state.positions_json.read().await.clone();
+        let valued_before = state.portfolio().await;
+
+        // The edit lands after the refresh read the positions...
+        state.delete_position(0).await.unwrap();
+        // ...and before its result comes back.
+        state.cache_portfolio(&valued_before, &before, "EUR").await;
+        assert!(state.portfolio_cache.read().await.is_none());
+        assert_eq!(state.get_positions().await.len(), 1);
+
+        // Same for a base currency changed in the meantime.
+        let now = state.positions_json.read().await.clone();
+        state.set_currency("USD".to_string()).await;
+        state.cache_portfolio(&valued_before, &now, "EUR").await;
+        assert!(state.portfolio_cache.read().await.is_none());
+        state.cache_portfolio(&valued_before, &now, "USD").await;
+        assert!(state.portfolio_cache.read().await.is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_positions_added_during_refreshes_are_kept() {
+        let state = Arc::new(offline_state());
+        let refresher = Arc::clone(&state);
+        let refreshes = tokio::spawn(async move {
+            for _ in 0..50 {
+                refresher.refresh_prices().await;
+            }
+        });
+        for i in 0..50 {
+            state
+                .add_position(CreatePositionRequest {
+                    name: Some(format!("P{i}")),
+                    ticker: None,
+                    asset_class: "Cash".to_string(),
+                    amount: 1.0,
+                    purchases: vec![],
+                })
+                .await
+                .unwrap();
+        }
+        refreshes.await.unwrap();
+        assert_eq!(state.get_positions().await.len(), 50);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_fills_in_missing_names_only() {
+        let fixture = crate::FixtureProvider::from_json(
+            r#"{"latest": {"AAA": {"price": 1.0}, "BBB": {"price": 1.0}},
+                "names": {"AAA": "Fund A", "BBB": "Fund B"}}"#,
+        )
+        .unwrap();
+        let state =
+            AppState::with_quotes("EUR".to_string(), AnyProvider::Fixture(Box::new(fixture)));
+        state
+            .set_positions_json(
+                r#"[{"Id": "pos_a", "Ticker": "AAA", "AssetClass": "Stocks", "Amount": 1},
+                    {"Id": "pos_b", "Name": "Mine", "Ticker": "BBB", "AssetClass": "Stocks", "Amount": 1},
+                    {"Id": "pos_c", "Name": null, "Ticker": "CCC", "AssetClass": "Stocks", "Amount": 1}]"#
+                    .to_string(),
+            )
+            .await;
+        let saved: Vec<Value> = serde_json::from_str(&state.positions_json.read().await).unwrap();
+        let names: Vec<Option<&str>> = saved.iter().map(|p| p["Name"].as_str()).collect();
+        assert_eq!(names, vec![Some("Fund A"), Some("Mine"), None]);
+        assert_eq!(with_fetched_names("not json", &Portfolio::new()), None);
     }
 
     #[tokio::test]
