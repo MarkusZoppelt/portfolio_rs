@@ -230,6 +230,34 @@ async fn test_validate_endpoint_with_file() {
 }
 
 #[tokio::test]
+async fn test_unusable_positions_are_refused_and_not_saved() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = tmp.path().join("positions.json");
+    std::fs::write(&file, CASH_ONLY).unwrap();
+    let app = router_with(CASH_ONLY, Some(file.to_str().unwrap().to_string()), None).await;
+    for (method, path, body, error) in [
+        (
+            "POST",
+            "/api/positions",
+            serde_json::json!({"assetClass": "", "amount": 1.0, "purchases": []}),
+            "invalid position: assetClass must not be empty",
+        ),
+        (
+            "PUT",
+            "/api/positions/0",
+            serde_json::json!({"amount": 1e30}),
+            "invalid position: amount 1000000000000000000000000000000 is negative or out of range",
+        ),
+    ] {
+        let request = json_request(method, path, body);
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(body_json(response).await["error"], error);
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), CASH_ONLY);
+}
+
+#[tokio::test]
 async fn test_gpg_backed_portfolio_is_never_rewritten() {
     let tmp = tempfile::TempDir::new().unwrap();
     let file = tmp.path().join("positions.json.gpg");

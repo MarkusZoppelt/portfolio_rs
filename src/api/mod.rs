@@ -154,10 +154,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Map an [`AppState`] position error: "not found" becomes 404, everything
-/// else is an internal error.
+/// Map an [`AppState`] position error: "not found" becomes 404, unusable
+/// values 400, everything else is an internal error.
 fn map_position_error(e: eyre::Report) -> ApiError {
-    if e.to_string().contains("position not found") {
+    if e.is::<crate::error::InvalidPosition>() {
+        bad_request(e)
+    } else if e.to_string().contains("position not found") {
         ApiError::NotFound("position not found".to_string())
     } else {
         ApiError::Internal(format!("{e:#}"))
@@ -479,7 +481,11 @@ async fn create_position(
     State(state): State<ApiState>,
     Json(req): Json<CreatePositionRequest>,
 ) -> Result<(StatusCode, Json<PositionDto>), ApiError> {
-    let dto = state.inner.add_position(req).await.map_err(internal)?;
+    let dto = state
+        .inner
+        .add_position(req)
+        .await
+        .map_err(map_position_error)?;
     persist(&state).await?;
     Ok((StatusCode::CREATED, Json(dto)))
 }
