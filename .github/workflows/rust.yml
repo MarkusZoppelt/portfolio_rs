@@ -39,6 +39,19 @@ jobs:
       - name: Coverage gate
         run: nix develop -c cargo coverage
 
+  # Known vulnerabilities in Cargo.lock (RustSec). Its own job, so a new
+  # advisory never hides the coverage result.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          extra_nix_config: |
+            accept-flake-config = true
+      - name: Audit dependencies
+        run: nix develop -c cargo audit
+
   nix-build:
     runs-on: ubuntu-latest
     steps:
