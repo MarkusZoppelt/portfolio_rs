@@ -201,6 +201,8 @@ impl Portfolio {
             .collect()
     }
 
+    /// Percent of the total per asset class. Spellings that differ only in
+    /// case are one class, under the first spelling used.
     pub fn get_allocation(&self) -> HashMap<String, f64> {
         let total_value = self.total_value_dec();
         if total_value.is_zero() {
@@ -208,17 +210,19 @@ impl Portfolio {
         }
 
         // Sum balances per class first, then take one percentage per class.
-        let mut balances: HashMap<String, Decimal> = HashMap::new();
+        let mut balances: HashMap<String, (String, Decimal)> = HashMap::new();
         for position in &self.positions {
             if !position.has_market_price() {
                 continue;
             }
-            *balances
-                .entry(position.get_asset_class().to_string())
-                .or_default() += position.balance_dec();
+            let class = position.get_asset_class();
+            balances
+                .entry(class.to_lowercase())
+                .or_insert_with(|| (class.to_string(), Decimal::ZERO))
+                .1 += position.balance_dec();
         }
         balances
-            .into_iter()
+            .into_values()
             .map(|(class, balance)| {
                 let percentage =
                     div(balance * Decimal::ONE_HUNDRED, total_value).unwrap_or(Decimal::ZERO);
@@ -525,6 +529,16 @@ impl Portfolio {
     }
 }
 
+/// Percent of `asset_class` in `allocation` (see
+/// [`Portfolio::get_allocation`]) in any case, 0 when it is not held.
+pub fn class_percent(allocation: &HashMap<String, f64>, asset_class: &str) -> f64 {
+    let wanted = asset_class.to_lowercase();
+    allocation
+        .iter()
+        .find(|(class, _)| class.to_lowercase() == wanted)
+        .map_or(0.0, |(_, percent)| *percent)
+}
+
 /// `(historic, current)` from each priced position's historic close lookup
 /// (`results` in the order of `positions`).
 ///
@@ -763,6 +777,25 @@ mod tests {
         ));
         assert_eq!(only_missing.get_total_value(), 0.0);
         assert!(only_missing.get_allocation().is_empty());
+    }
+
+    #[test]
+    fn allocation_merges_spellings_of_a_class() {
+        let mut portfolio = Portfolio::new();
+        for (class, amount) in [("stocks", 60.0), ("Stocks", 20.0), ("Cash", 20.0)] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                None,
+                class,
+                amount,
+                0.0,
+                PriceStatus::Live,
+            ));
+        }
+        let allocation = portfolio.get_allocation();
+        assert_eq!(allocation.len(), 2);
+        assert_eq!(allocation["stocks"], 80.0);
+        assert_eq!(class_percent(&allocation, "STOCKS"), 80.0);
+        assert_eq!(class_percent(&allocation, "Gold"), 0.0);
     }
 
     #[test]
