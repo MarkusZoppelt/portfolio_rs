@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
-use crate::money::{dec, to_f64, Decimal};
+use crate::money::{dec, is_storable, to_f64, Decimal};
+use crate::position::parse_purchase_date;
 use crate::services::atomic_write::write_atomic_with_backup;
 use crate::services::quotes::AnyProvider;
 use crate::{
@@ -28,6 +29,7 @@ use crate::{
     document::{
         decision_path, today, weekly_report_path, write_dated_document, DEFAULT_DECISION_TITLE,
     },
+    error::InvalidPosition,
     load_portfolio_file,
     policy::{AllocationTarget, Constraints, Policy, RiskProfile},
     report::generate_markdown_report,
@@ -466,6 +468,11 @@ impl AppState {
     }
 
     pub async fn add_position(&self, req: CreatePositionRequest) -> Result<PositionDto> {
+        check_position(
+            Some(&req.asset_class),
+            Some(req.amount),
+            Some(&req.purchases),
+        )?;
         let position = PortfolioPosition {
             id: Some(crate::position::new_position_id()),
             name: req.name,
@@ -523,6 +530,11 @@ impl AppState {
         key: &PositionKey,
         req: UpdatePositionRequest,
     ) -> Result<PositionDto> {
+        check_position(
+            req.asset_class.as_deref(),
+            req.amount,
+            req.purchases.as_deref(),
+        )?;
         let dto;
         {
             let mut json = self.positions_json.write().await;
@@ -1034,6 +1046,41 @@ impl PositionKey {
             Self::Id(id) => positions.iter().position(|p| p.id() == Some(id.as_str())),
         }
     }
+}
+
+/// Reject values that would be stored as something else (an overflowing
+/// number becomes 0) or that `validate` reports as errors.
+fn check_position(
+    asset_class: Option<&str>,
+    amount: Option<f64>,
+    purchases: Option<&[CreatePurchaseRequest]>,
+) -> Result<(), InvalidPosition> {
+    let invalid = |message: String| Err(InvalidPosition(message));
+    if asset_class.is_some_and(|c| c.trim().is_empty()) {
+        return invalid("assetClass must not be empty".to_string());
+    }
+    if let Some(amount) = amount.filter(|a| *a < 0.0 || !is_storable(*a)) {
+        return invalid(format!("amount {amount} is negative or out of range"));
+    }
+    for p in purchases.into_iter().flatten() {
+        let date = p.date.as_deref().filter(|d| !d.trim().is_empty());
+        if let Some(date) = date.filter(|d| parse_purchase_date(d).is_none()) {
+            return invalid(format!("purchase date '{date}' is not YYYY-MM-DD"));
+        }
+        // Sells have a negative quantity.
+        if !is_storable(p.quantity) {
+            return invalid(format!("purchase quantity {} is out of range", p.quantity));
+        }
+        if let Some(price) = p.price.filter(|v| *v < 0.0 || !is_storable(*v)) {
+            return invalid(format!(
+                "purchase price {price} is negative or out of range"
+            ));
+        }
+        if let Some(fees) = p.fees.filter(|v| !is_storable(*v)) {
+            return invalid(format!("purchase fees {fees} are out of range"));
+        }
+    }
+    Ok(())
 }
 
 /// The positions as written and as parsed, in the same order and all with
@@ -1797,6 +1844,50 @@ mod tests {
         assert_eq!(state.currency().await, "USD");
         assert!(state.portfolio_cache.read().await.is_none());
         assert!(state.portfolio().await.positions.is_empty());
+    }
+
+    #[test]
+    fn test_unusable_position_values_are_rejected() {
+        let purchase = |change: fn(&mut CreatePurchaseRequest)| {
+            let mut p = CreatePurchaseRequest {
+                date: Some("2025-01-02".to_string()),
+                quantity: -1.0,
+                price: Some(0.0),
+                fees: Some(-0.5),
+            };
+            change(&mut p);
+            check_position(None, None, Some(&[p])).map_err(|e| e.0)
+        };
+        assert_eq!(purchase(|_| ()), Ok(()));
+        assert_eq!(purchase(|p| p.date = Some(" ".to_string())), Ok(()));
+        for (result, message) in [
+            (
+                purchase(|p| p.date = Some("soon".to_string())),
+                "purchase date 'soon' is not YYYY-MM-DD",
+            ),
+            (
+                purchase(|p| p.quantity = 1e20),
+                "purchase quantity 100000000000000000000 is out of range",
+            ),
+            (
+                purchase(|p| p.price = Some(-1.0)),
+                "purchase price -1 is negative or out of range",
+            ),
+            (
+                purchase(|p| p.fees = Some(f64::INFINITY)),
+                "purchase fees inf are out of range",
+            ),
+            (
+                check_position(Some(" "), None, None).map_err(|e| e.0),
+                "assetClass must not be empty",
+            ),
+            (
+                check_position(Some("Cash"), Some(-1.0), None).map_err(|e| e.0),
+                "amount -1 is negative or out of range",
+            ),
+        ] {
+            assert_eq!(result.unwrap_err(), message);
+        }
     }
 
     #[tokio::test]

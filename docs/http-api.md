@@ -37,6 +37,9 @@ Notes:
   `id` is the array index, kept for older clients.
 - Purchase `price` is the recorded price only; prices estimated from
   historic closes are `null`.
+- Creating or updating a position with an empty `assetClass`, a negative
+  `amount` or `price`, a number beyond ±1e18 or a purchase `date` that is not
+  a date answers `400` with the reason in `error`, and changes nothing.
 - Position mutations are persisted back to the portfolio file, except for
   `.gpg` files, which are never rewritten.
 - Live quotes are cached for a short TTL; `POST /api/refresh` bypasses the

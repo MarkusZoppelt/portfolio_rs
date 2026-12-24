@@ -5,6 +5,12 @@
 
 use thiserror::Error;
 
+/// A position sent to [`crate::state::AppState`] with a value that cannot be
+/// used. The HTTP API answers it with 400.
+#[derive(Debug, Error)]
+#[error("invalid position: {0}")]
+pub struct InvalidPosition(pub String);
+
 /// Validation errors for user input in the TUI.
 ///
 /// These errors are shown directly to users and should be clear and actionable.
