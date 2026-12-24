@@ -6,7 +6,7 @@ use futures::future::join_all;
 use super::live::LiveData;
 use crate::money::{to_f64, Decimal};
 use crate::portfolio::Portfolio;
-use crate::position::parse_purchase_date;
+use crate::position::{parse_purchase_date, PriceStatus};
 use crate::services::quotes::AnyProvider;
 
 /// Weekly cumulative invested amount from the first dated, priced purchase
@@ -19,12 +19,17 @@ pub(super) fn get_historic_portfolio_data(
     let mut purchase_events: Vec<(DateTime<Utc>, f64)> = portfolio
         .positions
         .iter()
-        .flat_map(|position| position.get_purchases())
-        .filter_map(|purchase| {
+        // Without an FX rate the cost is unknown in the base currency.
+        .filter(|position| position.price_status() != PriceStatus::FxUnavailable)
+        .flat_map(|position| {
+            let fx = position.fx_factor_dec();
+            position.get_purchases().iter().map(move |p| (p, fx))
+        })
+        .filter_map(|(purchase, fx)| {
             let date = parse_purchase_date(purchase.date.as_deref()?)?;
             let price = purchase.effective_price()?;
             let invested = (price > Decimal::ZERO && purchase.quantity > Decimal::ZERO)
-                .then(|| to_f64(purchase.quantity * price))?;
+                .then(|| to_f64(purchase.quantity * price * fx))?;
             // A product that underflows to zero adds nothing to the curve.
             (invested > 0.0).then_some((date, invested))
         })
@@ -66,8 +71,9 @@ pub(super) fn get_historic_portfolio_data(
 /// At most ~78 weeks (~18 months) for speed and readability.
 const MAX_CHART_WEEKS: usize = 78;
 
-/// A ticker position as seen by the weekly chart: units held and the current
-/// spot price in the quote currency.
+/// A ticker position as seen by the weekly chart: units held times the
+/// current FX rate, so that `amount` times a price in the quote currency is a
+/// value in the base currency, and the current spot price.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Holding {
     pub(super) amount: f64,
@@ -86,7 +92,8 @@ pub(super) fn sample_weekly(closes: &[f64], weeks: usize) -> Option<Vec<f64>> {
     )
 }
 
-/// Weekly portfolio value: cash plus each holding's sampled price times its
+/// Weekly portfolio value: `cash` (cash and manual holdings, whose past
+/// values are not known) plus each holding's sampled price times its
 /// amount. `histories` lines up with `holdings`; a holding without usable
 /// history is valued at its current spot price for every week.
 pub(super) fn weekly_values(
@@ -110,7 +117,8 @@ pub(super) fn weekly_values(
 
 /// Weekly portfolio value since the first dated purchase, up to `now`: one
 /// history fetch per ticker across the full range, sampled weekly. The last
-/// point is the current live total.
+/// point is the current live total; as there, positions without a price or
+/// FX rate are left out. Past weeks use today's FX rate and quantities.
 pub(super) async fn compute_weekly_series_batch<L: LiveData>(
     portfolio: &Portfolio,
     live: &L,
@@ -132,15 +140,15 @@ pub(super) async fn compute_weekly_series_batch<L: LiveData>(
     let mut cash_sum = 0.0_f64;
     let mut tickers: Vec<&str> = Vec::new();
     let mut holdings: Vec<Holding> = Vec::new();
-    for position in &portfolio.positions {
+    for position in portfolio.positions.iter().filter(|p| p.has_market_price()) {
         if let Some(ticker) = position.get_ticker() {
             tickers.push(ticker);
             holdings.push(Holding {
-                amount: position.get_amount(),
+                amount: to_f64(position.quantity_dec() * position.fx_factor_dec()),
                 spot: position.market_price(),
             });
         } else {
-            cash_sum += position.get_amount();
+            cash_sum += position.get_balance();
         }
     }
 
@@ -257,6 +265,50 @@ mod tests {
         assert_eq!(series[0], (0.0, 2900.0));
         // The last point is the live total.
         assert_eq!(series[21], (21.0, 3100.0));
+    }
+
+    /// Prices that never moved must give a flat chart at the current total,
+    /// also for foreign tickers, manual holdings (valued at `Amount`, not at
+    /// their purchase quantity) and cash with old deposits.
+    #[tokio::test]
+    async fn charts_use_the_base_currency_and_current_values() {
+        let quotes = crate::FixtureProvider::from_json(
+            r#"{"latest": {"SPY": {"price": 500.0, "currency": "USD"},
+                           "NOFX": {"price": 7.0, "currency": "JPY"},
+                           "EURUSD=X": {"price": 2.0}}}"#,
+        )
+        .unwrap();
+        let positions = r#"[
+          {"Ticker": "SPY", "AssetClass": "Stocks", "Amount": 2,
+           "Purchases": [{"Date": "2025-05-19", "Quantity": 2, "Price": 400}]},
+          {"Ticker": "NOFX", "AssetClass": "Stocks", "Amount": 1,
+           "Purchases": [{"Date": "2025-05-19", "Quantity": 1, "Price": 7}]},
+          {"Name": "House", "AssetClass": "RealEstate", "Amount": 6000,
+           "Purchases": [{"Date": "2025-05-19", "Quantity": 1, "Price": 5000}]},
+          {"Name": "Cash", "AssetClass": "Cash", "Amount": 300,
+           "Purchases": [{"Date": "2025-05-19", "Quantity": 100}]}]"#;
+        let (portfolio, _) = crate::create_live_portfolio_with(
+            std::sync::Arc::new(quotes),
+            positions.to_string(),
+            "EUR",
+            false,
+        )
+        .await;
+        let mut live = FixtureLive::new();
+        live.fetch_history = true;
+        live.histories.insert("SPY".to_string(), vec![500.0; 10]);
+        live.histories.insert("NOFX".to_string(), vec![7.0; 10]);
+        // 2 × 500 USD at 2 USD per EUR, 6000 and 300.
+        let total = 6800.0;
+        assert_eq!(portfolio.get_total_value(), total);
+        assert_eq!(
+            compute_weekly_series_batch(&portfolio, &live, now()).await,
+            vec![(0.0, total), (1.0, total), (2.0, total)]
+        );
+        // Invested: 2 × 400 USD and 5000, then the current total.
+        let invested = get_historic_portfolio_data(&portfolio, now());
+        assert_eq!(invested[0], (0.0, 5400.0));
+        assert_eq!(invested.last(), Some(&(3.0, total)));
     }
 
     #[tokio::test]
