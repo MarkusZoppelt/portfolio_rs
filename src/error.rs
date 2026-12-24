@@ -13,6 +13,9 @@ pub enum ValidationError {
     #[error("Date is required")]
     DateRequired,
 
+    #[error("Invalid date: {0} (expected YYYY-MM-DD)")]
+    InvalidDate(String),
+
     #[error("Quantity is required")]
     QuantityRequired,
 

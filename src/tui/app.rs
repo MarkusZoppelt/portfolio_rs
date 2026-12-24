@@ -11,9 +11,9 @@ use tokio::sync::mpsc;
 
 use super::{AppMode, DisabledComponents, EditField, NetworkStatus, Tab, Trend};
 use crate::error::ValidationError;
-use crate::money::to_f64;
+use crate::money::{is_storable, to_f64};
 use crate::portfolio::Portfolio;
-use crate::position::{ensure_json_position_ids, PortfolioPosition, Purchase};
+use crate::position::{ensure_json_position_ids, parse_purchase_date, PortfolioPosition, Purchase};
 use crate::services::atomic_write::write_atomic_with_backup;
 
 pub struct App {
@@ -232,7 +232,10 @@ impl App {
         let Some((original_index, purchase)) = self.selected_purchase_entry() else {
             return;
         };
+        // Shown as the form types it (YYYY-MM-DD), whichever format the file uses.
         let date = purchase.date.clone().unwrap_or_default();
+        let date =
+            parse_purchase_date(&date).map_or(date, |parsed| parsed.format("%Y-%m-%d").to_string());
         let quantity = to_f64(purchase.quantity).to_string();
         // Only prefill the price when the original JSON has one, so an
         // automatic price is not saved by accident.
@@ -315,6 +318,11 @@ impl App {
         if self.purchase_date_input.trim().is_empty() {
             return Err(ValidationError::DateRequired);
         }
+        if parse_purchase_date(&self.purchase_date_input).is_none() {
+            return Err(ValidationError::InvalidDate(
+                self.purchase_date_input.clone(),
+            ));
+        }
         if self.purchase_quantity_input.trim().is_empty() {
             return Err(ValidationError::QuantityRequired);
         }
@@ -325,6 +333,13 @@ impl App {
         if quantity <= 0.0 {
             return Err(ValidationError::NonPositiveQuantity(quantity));
         }
+        // A number the loader cannot read back would lock the user out of
+        // the whole file.
+        if !is_storable(quantity) {
+            return Err(ValidationError::InvalidQuantity(
+                self.purchase_quantity_input.clone(),
+            ));
+        }
         let price: f64 = if self.purchase_price_input.trim().is_empty() {
             0.0
         } else {
@@ -334,6 +349,11 @@ impl App {
         };
         if price < 0.0 {
             return Err(ValidationError::NegativePrice(price));
+        }
+        if !is_storable(price) {
+            return Err(ValidationError::InvalidPrice(
+                self.purchase_price_input.clone(),
+            ));
         }
         Ok((quantity, price))
     }

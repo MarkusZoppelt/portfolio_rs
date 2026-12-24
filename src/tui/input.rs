@@ -18,6 +18,8 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if key.kind != KeyEventKind::Press {
         return Action::None;
     }
+    // An error stays up until the next key.
+    app.error_message = None;
     match app.mode {
         AppMode::Normal => return handle_normal_key(app, key.code),
         AppMode::PurchaseList => handle_purchase_list_key(app, key.code),
@@ -83,6 +85,11 @@ fn handle_form_key(app: &mut App, code: KeyCode) -> Action {
                 Err(e) => app.error_message = Some(e.to_string()),
             }
         }
+        KeyCode::Backspace if app.edit_field == EditField::Date => {
+            let mut digits = date_digits(&app.purchase_date_input);
+            digits.pop();
+            app.purchase_date_input = dashed_date(&digits);
+        }
         KeyCode::Backspace => {
             app.get_current_input_mut().pop();
         }
@@ -92,20 +99,33 @@ fn handle_form_key(app: &mut App, code: KeyCode) -> Action {
     Action::None
 }
 
+fn date_digits(input: &str) -> String {
+    input.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// `digits` as typed so far with the dashes of `YYYY-MM-DD`, each added as
+/// soon as the part before it is complete.
+fn dashed_date(digits: &str) -> String {
+    let mut out = String::new();
+    for (i, digit) in digits.chars().enumerate() {
+        out.push(digit);
+        if i == 3 || i == 5 {
+            out.push('-');
+        }
+    }
+    out
+}
+
 /// Type `c` into the focused form field. Dates take digits only and get
 /// their dashes automatically (`YYYY-MM-DD`); quantity and price take digits
 /// and one decimal point.
 fn type_form_char(app: &mut App, c: char) {
     match app.edit_field {
         EditField::Date if c.is_ascii_digit() => {
-            let current = app.get_current_input_mut();
-            // Count digits only (ignoring dashes)
-            if current.chars().filter(char::is_ascii_digit).count() < 8 {
-                current.push(c);
-                // Auto-add dashes at positions 4 and 7 (after YYYY and MM)
-                if current.len() == 4 || current.len() == 7 {
-                    current.push('-');
-                }
+            let mut digits = date_digits(&app.purchase_date_input);
+            if digits.len() < 8 {
+                digits.push(c);
+                app.purchase_date_input = dashed_date(&digits);
             }
         }
         EditField::Date => {}
@@ -260,6 +280,84 @@ mod tests {
         assert_eq!(app.purchase_date_input, "2025-03-15");
         press(&mut app, KeyCode::Backspace);
         assert_eq!(app.purchase_date_input, "2025-03-1");
+        // Deleting over a dash takes the digit before it, and retyping puts
+        // the dashes back where they belong.
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.purchase_date_input, "2025-03-");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.purchase_date_input, "2025-0");
+        for _ in 0..2 {
+            press(&mut app, KeyCode::Backspace);
+        }
+        assert_eq!(app.purchase_date_input, "202");
+        type_str(&mut app, "60601");
+        assert_eq!(app.purchase_date_input, "2026-06-01");
+    }
+
+    /// None of these may reach the file; the last one used to make it unloadable.
+    #[test]
+    fn unusable_input_is_rejected_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(&dir);
+        let huge = "9".repeat(30);
+        for (date, quantity, price, error) in [
+            (
+                "20251345",
+                "1",
+                "",
+                "Invalid date: 2025-13-45 (expected YYYY-MM-DD)",
+            ),
+            ("2025", "1", "", "Invalid date: 2025- (expected YYYY-MM-DD)"),
+            (
+                "02050601",
+                "1",
+                "",
+                "Invalid date: 0205-06-01 (expected YYYY-MM-DD)",
+            ),
+            (
+                "20250601",
+                "1",
+                &huge,
+                &format!("Invalid price format: {huge}"),
+            ),
+            (
+                "20250601",
+                &huge,
+                "",
+                &format!("Invalid quantity format: {huge}"),
+            ),
+        ] {
+            app.enter_add_purchase_mode();
+            type_str(&mut app, date);
+            press(&mut app, KeyCode::Tab);
+            type_str(&mut app, quantity);
+            press(&mut app, KeyCode::Char('0'));
+            press(&mut app, KeyCode::Backspace);
+            assert_eq!(app.purchase_quantity_input, quantity);
+            press(&mut app, KeyCode::Tab);
+            type_str(&mut app, price);
+            assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+            assert_eq!(app.error_message.as_deref(), Some(error));
+            assert_eq!(app.mode, AppMode::AddPurchase, "the form stays open");
+            // The next key dismisses the error.
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(app.error_message, None);
+        }
+        let file = std::fs::read_to_string(&app.data_file_path).unwrap();
+        assert_eq!(file, POSITIONS);
+    }
+
+    #[test]
+    fn editing_shows_other_date_formats_as_the_form_types_them() {
+        let dir = tempfile::tempdir().unwrap();
+        for (written, shown) in [("2024/01/05", "2024-01-05"), ("someday", "someday")] {
+            let mut app = app(&dir);
+            let position = &mut app.portfolio.as_mut().unwrap().positions[0];
+            position.purchases[0].date = Some(written.to_string());
+            app.selected_purchase = 1;
+            app.enter_edit_purchase_mode();
+            assert_eq!(app.purchase_date_input, shown);
+        }
     }
 
     #[test]

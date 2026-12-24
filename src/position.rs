@@ -708,6 +708,9 @@ pub fn from_string(data: &str) -> Result<Vec<PortfolioPosition>> {
 }
 
 /// Calendar date of a bar timestamp in the exchange's time zone.
+/// Years a purchase date may have, see [`parse_purchase_date`].
+const PURCHASE_YEARS: std::ops::RangeInclusive<i32> = 1800..=2999;
+
 fn exchange_date(response: &yahoo::YResponse, timestamp: i64) -> Option<NaiveDate> {
     let offset = response.metadata().map_or(0, |m| i64::from(m.gmtoffset));
     Some(DateTime::from_timestamp(timestamp + offset, 0)?.date_naive())
@@ -731,12 +734,17 @@ fn previous_close_at(response: &yahoo::YResponse, now: DateTime<Utc>) -> Option<
         .map(|q| q.close)
 }
 
+/// Midnight UTC of a purchase date: `YYYY-MM-DD`, `YYYY/MM/DD` or `DD-MM-YYYY`.
+///
+/// A year no purchase can have (a typo such as `0205`) is not a date either:
+/// charts and quote lookups would run from it, and far ones overflow.
 pub fn parse_purchase_date(date_str: &str) -> Option<DateTime<Utc>> {
     let s = date_str.trim();
     let parsed = NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(s, "%Y/%m/%d"))
         .or_else(|_| NaiveDate::parse_from_str(s, "%d-%m-%Y"))
-        .ok()?;
+        .ok()
+        .filter(|date| PURCHASE_YEARS.contains(&date.year()))?;
     Utc.with_ymd_and_hms(parsed.year(), parsed.month(), parsed.day(), 0, 0, 0)
         .single()
 }
