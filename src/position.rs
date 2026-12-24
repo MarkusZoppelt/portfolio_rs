@@ -867,6 +867,24 @@ fn previous_close_from(
     prev_close.map_err(|e| QuoteError::Provider(e.to_string()))
 }
 
+/// The remembered history of a range that ended more than a day before `now`,
+/// if it has bars. Those closes no longer change, so there is no need to ask
+/// again; a range that is still open, or had no bars, is fetched anew.
+fn settled_history(
+    ticker: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Option<Arc<yahoo::YResponse>> {
+    if now - to <= chrono::Duration::days(1) {
+        return None;
+    }
+    let key = (ticker.to_string(), from.timestamp(), to.timestamp());
+    recall(&HISTORIC_CACHE, &key, ())
+        .ok()
+        .filter(|history| history.quotes().is_ok_and(|bars| !bars.is_empty()))
+}
+
 /// A `[from, to]` history fetch, or the last good one for the same range.
 fn history_from(
     ticker: &str,
@@ -947,6 +965,21 @@ pub async fn handle_position(
     Ok(handle_position_with(crate::services::quotes::AnyProvider::configured(), position).await)
 }
 
+/// Historic closes requested together for one position. Positions are loaded
+/// in parallel too, so keep it small.
+const PURCHASE_LOOKUPS_AT_ONCE: usize = 4;
+
+/// Estimate the price of a dated purchase recorded without one.
+async fn fill_estimated_price<P: QuoteProvider>(provider: &P, ticker: &str, p: &mut Purchase) {
+    let needs_price = p.price.is_none_or(|v| v <= Decimal::ZERO) && p.quantity != Decimal::ZERO;
+    let date = p.date.as_deref().and_then(parse_purchase_date);
+    if let Some(date) = date.filter(|_| needs_price) {
+        if let Ok(close) = provider.close_on(ticker, date).await {
+            p.estimated_price = Some(dec(close.max(0.0)));
+        }
+    }
+}
+
 /// [`handle_position`] with an explicit [`QuoteProvider`]. Never drops the position.
 pub async fn handle_position_with<P: QuoteProvider>(
     provider: &P,
@@ -972,20 +1005,11 @@ pub async fn handle_position_with<P: QuoteProvider>(
         // Purchase prices are needed even without a current price: the cost
         // basis sizes an excluded position (Finance N1/N3). Sells get one too,
         // so their proceeds are known to performance (Finance retest N1).
-        if !position.purchases.is_empty() {
-            let mut filled_purchases = Vec::with_capacity(position.purchases.len());
-            for mut p in position.purchases.clone() {
-                let needs_price = p.price.is_none_or(|v| v <= Decimal::ZERO);
-                if needs_price && p.quantity != Decimal::ZERO {
-                    if let Some(date) = p.date.as_deref().and_then(parse_purchase_date) {
-                        if let Ok(close) = provider.close_on(ticker, date).await {
-                            p.estimated_price = Some(dec(close.max(0.0)));
-                        }
-                    }
-                }
-                filled_purchases.push(p);
-            }
-            position.purchases = filled_purchases;
+        for chunk in position.purchases.chunks_mut(PURCHASE_LOOKUPS_AT_ONCE) {
+            let lookups = chunk
+                .iter_mut()
+                .map(|p| fill_estimated_price(provider, ticker, p));
+            futures::future::join_all(lookups).await;
         }
 
         // Quote-dependent enrichment is useless without a live price, and a
@@ -1719,6 +1743,56 @@ mod tests {
         );
     }
 
+    /// Answers historic closes only once four are waiting.
+    struct FourAtOnce(tokio::sync::Barrier);
+
+    impl QuoteProvider for FourAtOnce {
+        async fn latest(&self, symbol: &str) -> Result<Quote, QuoteError> {
+            Err(QuoteError::Unavailable(symbol.to_string()))
+        }
+        async fn previous_close(&self, symbol: &str) -> Result<f64, QuoteError> {
+            Err(QuoteError::Unavailable(symbol.to_string()))
+        }
+        async fn close_on(&self, _: &str, date: DateTime<Utc>) -> Result<f64, QuoteError> {
+            self.0.wait().await;
+            Ok(f64::from(date.day()))
+        }
+        async fn name(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn test_purchase_prices_are_looked_up_four_at_a_time_in_order() {
+        let mut position =
+            PortfolioPosition::for_test(Some("FAKE"), "Stocks", 8.0, 0.0, PriceStatus::Live);
+        position.purchases = (1..=8)
+            .map(|day| Purchase {
+                date: Some(format!("2025-01-0{day}")),
+                quantity: Decimal::ONE,
+                price: None,
+                fees: None,
+                estimated_price: None,
+            })
+            .collect();
+        let provider = FourAtOnce(tokio::sync::Barrier::new(4));
+        let filled = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            handle_position_with(&provider, &mut position),
+        )
+        .await
+        .expect("fewer than four lookups at once");
+        let prices: Vec<f64> = filled
+            .purchases
+            .iter()
+            .map(|p| to_f64(p.estimated_price.unwrap()))
+            .collect();
+        assert_eq!(prices, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        assert_eq!(filled.price_status, PriceStatus::Unavailable);
+        assert!(provider.previous_close("FAKE").await.is_err());
+        assert_eq!(provider.name("FAKE").await, None);
+    }
+
     #[test]
     fn test_history_and_daily_bars() {
         let from = Utc.with_ymd_and_hms(2026, 10, 22, 0, 0, 0).unwrap();
@@ -1743,6 +1817,15 @@ mod tests {
         );
         let err = daily_bars_from("FAKE.HIST", other).unwrap_err();
         assert!(matches!(err, QuoteError::Provider(_)), "{err}");
+
+        // Asked again only while the range may still change.
+        let late = to + chrono::Duration::days(2);
+        assert!(settled_history("FAKE.HIST", from, to, late).is_some());
+        assert!(settled_history("FAKE.HIST", from, to, to).is_none());
+        assert!(settled_history("FAKE.OTHER", from, to, late).is_none());
+        let empty = chart(&days, &[None, None, None], None, None);
+        history_from("FAKE.EMPTY", from, to, Ok(empty)).unwrap();
+        assert!(settled_history("FAKE.EMPTY", from, to, late).is_none());
 
         // A chart without the close array has no bars.
         let no_close = chart(

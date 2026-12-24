@@ -33,12 +33,16 @@ pub(crate) async fn yahoo_previous_close(symbol: &str) -> Result<f64, QuoteError
     super::previous_close_from(symbol, fetched, Utc::now())
 }
 
-/// Daily history between two instants, falling back to the last good response.
+/// Daily history between two instants: remembered when the range is settled,
+/// and otherwise falling back to the last good response.
 pub async fn get_historic_price(
     ticker: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Arc<yahoo::YResponse>, yahoo::YahooError> {
+    if let Some(history) = super::settled_history(ticker, from, to, Utc::now()) {
+        return Ok(history);
+    }
     let connector = yahoo::YahooConnector::new()?;
     let (start, end) = super::offset_range(from, to);
     let fetched = connector.get_quote_history(ticker, start, end).await;

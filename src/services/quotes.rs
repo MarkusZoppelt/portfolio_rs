@@ -173,6 +173,9 @@ pub(crate) async fn bars_close_before(
     symbol: &str,
     date: DateTime<Utc>,
 ) -> Result<f64, QuoteError> {
+    // From midnight, so that the range is the same all day (see the cache in
+    // `position.rs`).
+    let date = date.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
     let bars = source
         .daily_bars(
             symbol,
@@ -674,7 +677,11 @@ mod tests {
     async fn test_bars_close_before_fetches_ten_days_back() {
         let source = Bars::new(Some(bars()));
         let mon = at(2025, 1, 6);
-        assert_eq!(bars_close_before(&source, "FAKE", mon).await.unwrap(), 10.0);
+        let noon = mon + chrono::Duration::hours(12);
+        assert_eq!(
+            bars_close_before(&source, "FAKE", noon).await.unwrap(),
+            10.0
+        );
         assert_eq!(source.windows(), vec![(at(2024, 12, 27), at(2025, 1, 7))]);
 
         let early = bars_close_before(&source, "FAKE", at(2025, 1, 3)).await;
