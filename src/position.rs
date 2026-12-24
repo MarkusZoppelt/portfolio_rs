@@ -14,6 +14,7 @@ use crate::services::quotes::{DailyBar, Quote, QuoteError, QuoteProvider};
 
 #[path = "position_io.rs"]
 mod io;
+pub(crate) use io::connector as yahoo_connector;
 pub use io::get_historic_price;
 pub(crate) use io::{yahoo_daily_bars, yahoo_latest, yahoo_name, yahoo_previous_close};
 

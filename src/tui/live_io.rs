@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use time::OffsetDateTime;
-use yahoo_finance_api as yahoo;
 
 use super::history::fetches_yahoo_history;
 use super::live::LiveData;
@@ -38,7 +37,7 @@ impl LiveData for ConfiguredLive {
         let start = OffsetDateTime::from_unix_timestamp(start.timestamp()).ok()?;
         let end = OffsetDateTime::from_unix_timestamp(end.timestamp()).ok()?;
         let fetch = async {
-            yahoo::YahooConnector::new()?
+            crate::position::yahoo_connector()?
                 .get_quote_history(ticker, start, end)
                 .await
         };
