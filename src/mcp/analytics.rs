@@ -4,7 +4,7 @@
 
 use super::dto::*;
 use crate::money::{dec, div, percent_of, sum, to_f64, Decimal};
-use crate::policy::Policy;
+use crate::policy::{is_same_asset_class, Policy};
 use crate::portfolio::Portfolio;
 use crate::position::{parse_purchase_date, ExcludedBasis, PortfolioPosition, PriceStatus};
 use serde_json::json;
@@ -196,7 +196,7 @@ pub fn position_rows(
     let mut rows: Vec<PositionRow> = all
         .iter()
         .filter(|p| include_manual || kind(p) != "manual")
-        .filter(|p| asset_class.is_none_or(|c| p.get_asset_class().eq_ignore_ascii_case(c)))
+        .filter(|p| asset_class.is_none_or(|c| is_same_asset_class(p.get_asset_class(), c)))
         .map(|p| {
             let value = value_base(p);
             let market = kind(p) == "market";
@@ -452,7 +452,7 @@ pub fn data_quality_summary(portfolio: &Portfolio, base: &str) -> DataQuality {
         if !dq
             .affected_classes
             .iter()
-            .any(|c| c.eq_ignore_ascii_case(&class))
+            .any(|c| is_same_asset_class(c, &class))
         {
             dq.affected_classes.push(class);
         }
@@ -978,7 +978,7 @@ pub fn check_policy_with(
     let priced_only = |v: Decimal| percent_of(v, alloc.total).map_or(0.0, pct);
     let class_priced = |class: &str| -> Decimal {
         let positions = portfolio.positions.iter();
-        let of_class = positions.filter(|p| p.get_asset_class().eq_ignore_ascii_case(class));
+        let of_class = positions.filter(|p| is_same_asset_class(p.get_asset_class(), class));
         sum(of_class.filter_map(value_base))
     };
     let range_detail = |c: &ClassAllocation| {
@@ -1022,7 +1022,7 @@ pub fn check_policy_with(
         }
         let own_excluded = alloc.immaterial
             && portfolio.positions.iter().any(|p| {
-                value_base(p).is_none() && p.get_asset_class().eq_ignore_ascii_case(&c.asset_class)
+                value_base(p).is_none() && is_same_asset_class(p.get_asset_class(), &c.asset_class)
             });
         match c.drift_points {
             // Immaterial exclusions: an unpriced position of this class may

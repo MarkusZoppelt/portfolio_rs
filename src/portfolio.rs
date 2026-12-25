@@ -11,6 +11,7 @@ use futures::future::join_all;
 use piechart::{Chart, Color};
 
 use crate::money::{dec, div, percent_change, percent_of, sum, to_f64, Decimal};
+use crate::policy::is_same_asset_class;
 use crate::position::{PortfolioPosition, PriceStatus};
 use crate::services::quotes::{AnyProvider, QuoteError, QuoteProvider};
 
@@ -528,10 +529,9 @@ impl Portfolio {
 /// Percent of `asset_class` in `allocation` (see
 /// [`Portfolio::get_allocation`]) in any case, 0 when it is not held.
 pub fn class_percent(allocation: &HashMap<String, f64>, asset_class: &str) -> f64 {
-    let wanted = asset_class.to_lowercase();
     allocation
         .iter()
-        .find(|(class, _)| class.to_lowercase() == wanted)
+        .find(|(class, _)| is_same_asset_class(class, asset_class))
         .map_or(0.0, |(_, percent)| *percent)
 }
 
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn allocation_merges_spellings_of_a_class() {
         let mut portfolio = Portfolio::new();
-        for (class, amount) in [("stocks", 60.0), ("Stocks", 20.0), ("Cash", 20.0)] {
+        for (class, amount) in [("Öl", 60.0), ("öl", 20.0), ("Cash", 20.0)] {
             portfolio.add_position(PortfolioPosition::for_test(
                 None,
                 class,
@@ -826,8 +826,8 @@ mod tests {
         }
         let allocation = portfolio.get_allocation();
         assert_eq!(allocation.len(), 2);
-        assert_eq!(allocation["stocks"], 80.0);
-        assert_eq!(class_percent(&allocation, "STOCKS"), 80.0);
+        assert_eq!(allocation["Öl"], 80.0);
+        assert_eq!(class_percent(&allocation, "ÖL"), 80.0);
         assert_eq!(class_percent(&allocation, "Gold"), 0.0);
     }
 
