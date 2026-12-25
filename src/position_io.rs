@@ -21,7 +21,9 @@ pub(crate) fn connector() -> Result<&'static yahoo::YahooConnector, yahoo::Yahoo
     if let Some(connector) = CONNECTOR.get() {
         return Ok(connector);
     }
-    let connector = yahoo::YahooConnector::new()?;
+    let connector = yahoo::YahooConnector::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
     Ok(CONNECTOR.get_or_init(|| connector))
 }
 
@@ -51,13 +53,14 @@ pub async fn get_historic_price(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Arc<yahoo::YResponse>, yahoo::YahooError> {
-    if let Some(history) = super::settled_history(ticker, from, to, Utc::now()) {
+    let now = Utc::now();
+    if let Some(history) = super::settled_history(ticker, from, to, now) {
         return Ok(history);
     }
     let connector = connector()?;
     let (start, end) = super::offset_range(from, to);
     let fetched = connector.get_quote_history(ticker, start, end).await;
-    super::history_from(ticker, from, to, fetched)
+    super::history_from(ticker, from, to, now, fetched)
 }
 
 /// Daily bars in `[from, to]`, dated in the exchange's local time zone.
