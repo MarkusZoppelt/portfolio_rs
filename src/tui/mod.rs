@@ -233,8 +233,6 @@ pub enum Tab {
 pub enum AppMode {
     /// Looking at a tab.
     Normal,
-    /// Editing an amount directly. No key opens this mode anymore.
-    Edit,
     /// Looking at the purchases of a position.
     PurchaseList,
     /// Entering a new purchase.

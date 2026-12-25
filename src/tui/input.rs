@@ -25,9 +25,6 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
         AppMode::Normal => return handle_normal_key(app, key.code),
         AppMode::PurchaseList => handle_purchase_list_key(app, key.code),
         AppMode::AddPurchase | AppMode::EditPurchase => return handle_form_key(app, key.code),
-        // Legacy amount editor: only cancelling is supported.
-        AppMode::Edit if key.code == KeyCode::Esc => app.exit_edit_mode(),
-        AppMode::Edit => {}
     }
     Action::None
 }
@@ -431,19 +428,5 @@ mod tests {
         app.purchase_date_input = "2025-01-01".into();
         assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
         assert_eq!(app.error_message.as_deref(), Some("Quantity is required"));
-    }
-
-    #[test]
-    fn legacy_edit_mode_only_cancels() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut app = app(&dir);
-        app.mode = AppMode::Edit;
-        app.edit_input = "12".into();
-        press(&mut app, KeyCode::Char('q'));
-        assert_eq!(app.mode, AppMode::Edit);
-        assert!(!app.should_quit);
-        press(&mut app, KeyCode::Esc);
-        assert_eq!(app.mode, AppMode::Normal);
-        assert!(app.edit_input.is_empty());
     }
 }

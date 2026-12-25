@@ -49,8 +49,6 @@ pub struct App {
     pub selected_position: usize,
     /// The selected row in the list of purchases. Row 0 adds a new one.
     pub selected_purchase: usize,
-    /// The text of the amount editor. See [`AppMode::Edit`].
-    pub edit_input: String,
     /// The date in the purchase form.
     pub purchase_date_input: String,
     /// The quantity in the purchase form.
@@ -99,7 +97,6 @@ impl App {
             mode: AppMode::Normal,
             selected_position: 0,
             selected_purchase: 0,
-            edit_input: String::new(),
             purchase_date_input: String::new(),
             purchase_quantity_input: String::new(),
             purchase_price_input: String::new(),
@@ -257,7 +254,6 @@ impl App {
     /// Closes the list or form and discards the input.
     pub fn exit_edit_mode(&mut self) {
         self.mode = AppMode::Normal;
-        self.edit_input.clear();
         self.clear_purchase_inputs();
     }
 
@@ -995,11 +991,10 @@ mod tests {
         app.enter_edit_purchase_mode();
         assert_eq!(app.mode, AppMode::AddPurchase);
 
-        app.edit_input = "1".into();
         app.purchase_quantity_input = "2".into();
         app.exit_edit_mode();
         assert_eq!(app.mode, AppMode::Normal);
-        assert!(app.edit_input.is_empty() && app.purchase_quantity_input.is_empty());
+        assert!(app.purchase_quantity_input.is_empty());
     }
 
     #[test]
