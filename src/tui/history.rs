@@ -19,7 +19,7 @@ pub(super) fn get_historic_portfolio_data(
     let mut purchase_events: Vec<(DateTime<Utc>, f64)> = portfolio
         .positions
         .iter()
-        // Without an FX rate the cost is unknown in the base currency.
+        // Without an exchange rate, the cost in the base currency is unknown.
         .filter(|position| position.price_status() != PriceStatus::FxUnavailable)
         .flat_map(|position| {
             let fx = position.fx_factor_dec();
@@ -71,9 +71,11 @@ pub(super) fn get_historic_portfolio_data(
 /// At most ~78 weeks (~18 months) for speed and readability.
 const MAX_CHART_WEEKS: usize = 78;
 
-/// A ticker position as seen by the weekly chart: units held times the
-/// current FX rate, so that `amount` times a price in the quote currency is a
-/// value in the base currency, and the current spot price.
+/// A ticker position in the weekly chart.
+///
+/// `amount` is the quantity times the current exchange rate. Multiplied by a
+/// price in the quote currency, it gives a value in the base currency. `spot`
+/// is the current price in the quote currency.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Holding {
     pub(super) amount: f64,
@@ -92,9 +94,9 @@ pub(super) fn sample_weekly(closes: &[f64], weeks: usize) -> Option<Vec<f64>> {
     )
 }
 
-/// Weekly portfolio value: `cash` (cash and manual holdings, whose past
-/// values are not known) plus each holding's sampled price times its
-/// amount. `histories` lines up with `holdings`; a holding without usable
+/// Weekly portfolio value: `cash` plus the price of each holding times its
+/// amount. `cash` also includes manual holdings, because their past values are
+/// not known. `histories` lines up with `holdings`; a holding without usable
 /// history is valued at its current spot price for every week.
 pub(super) fn weekly_values(
     cash: f64,
@@ -115,10 +117,11 @@ pub(super) fn weekly_values(
     totals
 }
 
-/// Weekly portfolio value since the first dated purchase, up to `now`: one
-/// history fetch per ticker across the full range, sampled weekly. The last
-/// point is the current live total; as there, positions without a price or
-/// FX rate are left out. Past weeks use today's FX rate and quantities.
+/// Weekly portfolio value from the first dated purchase to `now`.
+///
+/// Prices come from one history request per ticker. The last point is the
+/// current total. Past weeks use the quantities and exchange rates of today.
+/// Positions without a price or exchange rate are left out, as in the total.
 pub(super) async fn compute_weekly_series_batch<L: LiveData>(
     portfolio: &Portfolio,
     live: &L,

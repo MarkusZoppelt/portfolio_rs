@@ -91,7 +91,13 @@ Switch tabs with `h`/`l`, `Tab` or `1`/`2`, quit with `q`. Start on a tab with
 | `components` | List TUI components for `--disable` |
 
 Without a file argument, commands use the portfolio file (or workspace) from
-your config. Run `portfolio_rs <COMMAND> --help` for details.
+your config. Run `portfolio_rs <COMMAND> --help` for details, or
+`portfolio_rs --version` to see which version you have.
+
+`policy validate` checks that all targets add up to 100%, that no asset class
+has two targets, and that no value is negative. Upper and lower case do not
+matter in asset class names, so `stocks` in your portfolio matches `Stocks` in
+your policy.
 
 ## Documentation
 

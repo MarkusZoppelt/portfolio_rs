@@ -18,7 +18,7 @@ pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if key.kind != KeyEventKind::Press {
         return Action::None;
     }
-    // An error stays up until the next key.
+    // An error message stays visible until the next key press.
     app.error_message = None;
     match app.mode {
         AppMode::Normal => return handle_normal_key(app, key.code),
@@ -88,7 +88,7 @@ fn handle_form_key(app: &mut App, code: KeyCode) -> Action {
         KeyCode::Backspace if app.edit_field == EditField::Date => {
             let mut digits = date_digits(&app.purchase_date_input);
             digits.pop();
-            app.purchase_date_input = dashed_date(&digits);
+            app.purchase_date_input = format_partial_date(&digits);
         }
         KeyCode::Backspace => {
             app.get_current_input_mut().pop();
@@ -103,9 +103,11 @@ fn date_digits(input: &str) -> String {
     input.chars().filter(char::is_ascii_digit).collect()
 }
 
-/// `digits` as typed so far with the dashes of `YYYY-MM-DD`, each added as
-/// soon as the part before it is complete.
-fn dashed_date(digits: &str) -> String {
+/// Format up to eight digits as `YYYY-MM-DD` while the user is typing.
+///
+/// A dash appears as soon as the year or the month is complete, so `2025`
+/// becomes `2025-`.
+fn format_partial_date(digits: &str) -> String {
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
         out.push(digit);
@@ -125,7 +127,7 @@ fn type_form_char(app: &mut App, c: char) {
             let mut digits = date_digits(&app.purchase_date_input);
             if digits.len() < 8 {
                 digits.push(c);
-                app.purchase_date_input = dashed_date(&digits);
+                app.purchase_date_input = format_partial_date(&digits);
             }
         }
         EditField::Date => {}

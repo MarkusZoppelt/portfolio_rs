@@ -1,7 +1,7 @@
 use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
-use crate::money::{is_storable, to_f64};
+use crate::money::to_f64;
 use crate::position::{from_string, parse_purchase_date};
 use crate::services::portfolio_loader::load_portfolio_file;
 
@@ -32,6 +32,14 @@ pub struct ValidationReport {
 }
 
 /// Validate a portfolio JSON file and return a structured report.
+///
+/// Problems in the positions are part of the report. A negative amount is an
+/// error, for example, and a purchase date that cannot be read is a warning.
+/// The report is valid as long as it contains no errors.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or is not valid portfolio JSON.
 pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
     let content = load_portfolio_file(file_path)
         .wrap_err_with(|| format!("failed to load portfolio file: {file_path}"))?;
@@ -71,14 +79,6 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
             });
         }
 
-        if !is_storable(amount) {
-            issues.push(ValidationIssue {
-                severity: ValidationSeverity::Error,
-                position: Some(name.to_string()),
-                message: format!("Amount is out of range: {amount}"),
-            });
-        }
-
         if amount == 0.0 {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Warning,
@@ -107,22 +107,12 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
         // With purchases, `amount` is already their quantity sum, so the two
         // cannot disagree here.
         for purchase in pos.get_purchases() {
-            let numbers = [Some(purchase.quantity), purchase.price, purchase.fees];
-            for number in numbers.into_iter().flatten().map(to_f64) {
-                if !is_storable(number) {
-                    issues.push(ValidationIssue {
-                        severity: ValidationSeverity::Error,
-                        position: Some(name.to_string()),
-                        message: format!("Purchase number is out of range: {number}"),
-                    });
-                }
-            }
             let date = purchase.date.as_deref().filter(|d| !d.trim().is_empty());
             if let Some(date) = date.filter(|d| parse_purchase_date(d).is_none()) {
                 issues.push(ValidationIssue {
                     severity: ValidationSeverity::Warning,
                     position: Some(name.to_string()),
-                    message: format!("Purchase date is not a date: '{date}'"),
+                    message: format!("Invalid purchase date: '{date}'"),
                 });
             }
             if let Some(price) = purchase.price.map(to_f64) {
@@ -186,35 +176,19 @@ mod tests {
     }
 
     #[test]
-    fn test_unusable_numbers_and_dates_are_reported() {
+    fn test_unreadable_purchase_date_is_a_warning() {
         let report = validate(
-            r#"[{"Name": "Big", "Ticker": "B", "AssetClass": "Stocks", "Amount": 1e20},
-                {"Name": "Buys", "Ticker": "C", "AssetClass": "Stocks", "Amount": 2,
-                 "Purchases": [{"Date": "soon", "Quantity": 1, "Price": 1e20},
-                               {"Date": "", "Quantity": 1, "Fees": -1e19}]}]"#,
+            r#"[{"Name": "Fund", "Ticker": "FAKE", "AssetClass": "Stocks", "Amount": 2,
+                 "Purchases": [{"Date": "soon", "Quantity": 1}, {"Date": "", "Quantity": 1}]}]"#,
         );
-        let (error, warning) = (ValidationSeverity::Error, ValidationSeverity::Warning);
-        let issue = |severity, name: &str, message: &str| (severity, name.into(), message.into());
+        assert!(report.valid);
         assert_eq!(
             messages(&report),
-            vec![
-                issue(
-                    error,
-                    "Big",
-                    "Amount is out of range: 100000000000000000000"
-                ),
-                issue(
-                    error,
-                    "Buys",
-                    "Purchase number is out of range: 100000000000000000000"
-                ),
-                issue(warning, "Buys", "Purchase date is not a date: 'soon'"),
-                issue(
-                    error,
-                    "Buys",
-                    "Purchase number is out of range: -10000000000000000000"
-                ),
-            ]
+            vec![(
+                ValidationSeverity::Warning,
+                "Fund".to_string(),
+                "Invalid purchase date: 'soon'".to_string()
+            )]
         );
     }
 

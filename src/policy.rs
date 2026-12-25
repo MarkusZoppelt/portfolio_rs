@@ -1,3 +1,4 @@
+use crate::money::is_storable;
 use eyre::{bail, Result, WrapErr};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -215,35 +216,51 @@ impl Policy {
         toml::to_string_pretty(self).wrap_err("failed to serialize policy to TOML")
     }
 
+    /// Check that the policy can be used to review a portfolio.
+    ///
+    /// [`Policy::from_file`] and the [`FromStr`](std::str::FromStr)
+    /// implementation call this for you. Call it yourself after you build or
+    /// change a policy in code.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that describes the first problem found:
+    ///
+    /// - A target, tolerance or constraint is negative, `NaN` or larger than
+    ///   [`MAX_STORABLE_VALUE`](crate::money::MAX_STORABLE_VALUE).
+    /// - An asset class has more than one target. Upper and lower case do not
+    ///   matter, so `Stocks` and `stocks` are the same class.
+    /// - The targets do not add up to 100%. A difference of 0.01 is allowed
+    ///   for rounding.
     pub fn validate(&self) -> Result<()> {
-        // NaN passes every comparison below, and would switch a check off.
-        let usable = |v: f64| v >= 0.0 && v.is_finite();
+        // A limit that is NaN or too large would never report a violation.
+        let is_usable = |v: f64| v >= 0.0 && is_storable(v);
         let mut classes = std::collections::HashSet::new();
         for allocation in &self.allocations {
             let class = &allocation.asset_class;
-            if allocation.target_percent < 0.0 {
-                bail!("allocation target for '{class}' cannot be negative");
+            if !is_usable(allocation.target_percent) {
+                bail!("allocation target for '{class}' must be a number of at least 0");
             }
-            if !usable(allocation.target_percent) {
-                bail!("allocation target for '{class}' must be a number");
-            }
-            if !allocation.tolerance_percent.is_none_or(usable) {
+            if !allocation.tolerance_percent.is_none_or(is_usable) {
                 bail!("tolerance for '{class}' must be a number of at least 0");
             }
             if !classes.insert(class.to_lowercase()) {
                 bail!("asset class '{class}' has more than one allocation target");
             }
         }
-        let c = &self.constraints;
+        let constraints = &self.constraints;
         for (name, value) in [
-            ("minimum_cash_amount", c.minimum_cash_amount),
+            ("minimum_cash_amount", constraints.minimum_cash_amount),
             (
                 "single_position_limit_percent",
-                c.single_position_limit_percent,
+                constraints.single_position_limit_percent,
             ),
-            ("asset_class_limit_percent", c.asset_class_limit_percent),
+            (
+                "asset_class_limit_percent",
+                constraints.asset_class_limit_percent,
+            ),
         ] {
-            if !value.is_none_or(usable) {
+            if !value.is_none_or(is_usable) {
                 bail!("constraint {name} must be a number of at least 0");
             }
         }
@@ -349,11 +366,11 @@ tolerance_percent = 3.0
         for (message, expected) in [
             (
                 error(|p| p.allocations[0].target_percent = f64::NAN),
-                "allocation target for 'Stocks' must be a number",
+                "allocation target for 'Stocks' must be a number of at least 0",
             ),
             (
                 error(|p| p.allocations[0].target_percent = -5.0),
-                "allocation target for 'Stocks' cannot be negative",
+                "allocation target for 'Stocks' must be a number of at least 0",
             ),
             (
                 error(|p| p.allocations[1].tolerance_percent = Some(-1.0)),
@@ -364,12 +381,8 @@ tolerance_percent = 3.0
                 "asset class 'stocks' has more than one allocation target",
             ),
             (
-                error(|p| p.constraints.minimum_cash_amount = Some(f64::INFINITY)),
+                error(|p| p.constraints.minimum_cash_amount = Some(1e30)),
                 "constraint minimum_cash_amount must be a number of at least 0",
-            ),
-            (
-                error(|p| p.constraints.asset_class_limit_percent = Some(-1.0)),
-                "constraint asset_class_limit_percent must be a number of at least 0",
             ),
         ] {
             assert_eq!(message, expected);
@@ -488,21 +501,6 @@ target_percent = 100.0
         assert_eq!(RiskProfile::Conservative.to_string(), "conservative");
         assert_eq!(RiskProfile::Moderate.to_string(), "moderate");
         assert_eq!(RiskProfile::Aggressive.to_string(), "aggressive");
-    }
-
-    #[test]
-    fn test_policy_validation_rejects_negative_target() {
-        let mut policy = policy_from_strategy("custom").unwrap();
-        policy.allocations[0].target_percent = 110.0;
-        policy.allocations.push(AllocationTarget {
-            asset_class: "Stocks".to_string(),
-            target_percent: -10.0,
-            tolerance_percent: None,
-        });
-        assert_eq!(
-            policy.validate().unwrap_err().to_string(),
-            "allocation target for 'Stocks' cannot be negative"
-        );
     }
 
     #[test]

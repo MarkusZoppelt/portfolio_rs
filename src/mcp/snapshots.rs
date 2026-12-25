@@ -145,9 +145,12 @@ pub struct SkippedLine {
 /// `valueBase` (rounding to cents per position).
 pub const TOTAL_TOLERANCE: f64 = 0.05;
 
-/// One line as a snapshot with a strict date, else why not and its date.
-fn parse_line(l: &str) -> Result<Snapshot, (&'static str, Option<String>)> {
-    let v: serde_json::Value = serde_json::from_str(l).map_err(|_| ("bad_json", None))?;
+/// Parse one line of the snapshot file.
+///
+/// The error contains the reason, as in [`SkippedLine::reason`], and the date
+/// of the line if it has one.
+fn parse_line(line: &str) -> Result<Snapshot, (&'static str, Option<String>)> {
+    let v: serde_json::Value = serde_json::from_str(line).map_err(|_| ("bad_json", None))?;
     let date = v.get("date").and_then(|d| d.as_str()).map(String::from);
     let total_is_null = v.get("totalBase").is_some_and(|t| t.is_null());
     match serde_json::from_value::<Snapshot>(v) {
@@ -212,7 +215,8 @@ pub fn read(path: &Path) -> (Vec<Snapshot>, Vec<SkippedLine>) {
     let Ok(bytes) = std::fs::read(path) else {
         return (Vec::new(), Vec::new());
     };
-    // Lossy: a damaged byte costs its own line at most, not the history.
+    // Replace invalid UTF-8 instead of failing. One damaged byte then affects
+    // a single line and not the whole history.
     let (parsed, mut bad) = parse(&String::from_utf8_lossy(&bytes));
     let mut out = Vec::new();
     for (line, s) in parsed {
@@ -234,7 +238,7 @@ pub fn from_portfolio(portfolio: &Portfolio, base: &str, date: &str, stale: bool
     let (rows, _, _) =
         analytics::position_rows(portfolio, base, true, None, super::dto::SortBy::Name);
     let txs = analytics::transactions(portfolio, base, None);
-    let txs = super::performance::TxIndex::new(&txs);
+    let txs = super::performance::TransactionIndex::new(&txs);
     // Cash quantity is the account balance (`Amount`), not a purchase sum.
     let cash_qty: std::collections::HashMap<String, f64> = portfolio
         .positions
@@ -296,12 +300,24 @@ pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Insert or replace the snapshot for its date and rewrite the file
-/// atomically (temp file in the same dir, fsync, rename, dir fsync), mode 0600.
+/// Write `snap` to the snapshot file at `path`, replacing an earlier snapshot
+/// of the same day.
 ///
-/// Every other line is kept byte for byte, also those [`read`] skips
-/// (damaged, or written by another version): this file is the only copy of
-/// the history. For the same reason a file that cannot be read is an error.
+/// All other lines stay exactly as they are, even if [`read`] skips them. The
+/// file is the only copy of the history, so a damaged line may still be worth
+/// repairing by hand.
+///
+/// An incomplete snapshot does not replace a complete one of the same day. In
+/// that case, the file is left alone and the result is
+/// [`Upsert::KeptComplete`].
+///
+/// The file is replaced atomically and only its owner can read it (mode 0600).
+/// Missing directories are created.
+///
+/// # Errors
+///
+/// Returns an error if the existing file cannot be read or the new one cannot
+/// be written. The existing file is not changed then.
 pub fn upsert(path: &Path, snap: &Snapshot) -> Result<Upsert> {
     let dir = path
         .parent()
@@ -331,7 +347,7 @@ pub fn upsert(path: &Path, snap: &Snapshot) -> Result<Upsert> {
         Err(e) => return Err(e).wrap_err("cannot read the snapshot history"),
     };
     let mut body = Vec::with_capacity(existing.len());
-    // The last line for a day is the one that counts, as in `read`.
+    // If a day has several lines, the last one counts, as in `read`.
     let mut replaced = None;
     for line in existing.split(|b| *b == b'\n') {
         if line.trim_ascii().is_empty() {

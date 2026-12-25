@@ -133,8 +133,9 @@ looser date, a missing field (such as a null `totalBase`), a negative position
 `valueBase`, or a `totalBase` more than 0.05 off the sum of the positions are
 skipped and counted in `dataCoverage.skippedLines`, with a
 `snapshot_lines_skipped` warning naming each line's reason (`detail.lines`)
-because they can move the start point. `portfolio_rs snapshot` keeps such
-implausible lines in the file untouched.
+because they can move the start point. `portfolio_rs snapshot` never changes or
+removes skipped lines, so you can still repair them by hand. If it cannot read
+the file at all, it stops with an error and leaves the file alone.
 `fxEffect` and `mwrPercent` are null for now, and nothing is reconstructed from
 historic closes (`reconstructed: false`).
 

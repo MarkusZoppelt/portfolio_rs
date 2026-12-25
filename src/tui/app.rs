@@ -232,7 +232,7 @@ impl App {
         let Some((original_index, purchase)) = self.selected_purchase_entry() else {
             return;
         };
-        // Shown as the form types it (YYYY-MM-DD), whichever format the file uses.
+        // The file may use another date format. The form uses YYYY-MM-DD.
         let date = purchase.date.clone().unwrap_or_default();
         let date =
             parse_purchase_date(&date).map_or(date, |parsed| parsed.format("%Y-%m-%d").to_string());
@@ -333,8 +333,7 @@ impl App {
         if quantity <= 0.0 {
             return Err(ValidationError::NonPositiveQuantity(quantity));
         }
-        // A number the loader cannot read back would lock the user out of
-        // the whole file.
+        // The file could not be opened again with a number that is too large.
         if !is_storable(quantity) {
             return Err(ValidationError::InvalidQuantity(
                 self.purchase_quantity_input.clone(),

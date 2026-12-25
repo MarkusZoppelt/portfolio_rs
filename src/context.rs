@@ -5,7 +5,7 @@ use eyre::{eyre, Result};
 use serde::Serialize;
 
 use crate::mcp::dto::{money as cents, sum_money};
-use crate::money::{percent_of, sum, to_f64, Decimal};
+use crate::money::{percent_of, saturating_sum, to_f64, Decimal};
 use crate::policy::Policy;
 use crate::portfolio::Portfolio;
 use crate::position::PriceStatus;
@@ -64,7 +64,7 @@ pub struct CashBuffer {
 impl CashBuffer {
     pub fn new(portfolio: &Portfolio, policy: Option<&Policy>) -> Self {
         let cash = portfolio.positions.iter().filter(|p| p.is_cash());
-        let actual = sum(cash.map(|p| p.balance_dec()));
+        let actual = saturating_sum(cash.map(|p| p.balance_dec()));
         let minimum = policy
             .and_then(|p| p.constraints.minimum_cash_amount)
             .and_then(Decimal::from_f64_retain);
@@ -180,7 +180,8 @@ impl PortfolioContext {
             .unwrap_or(SINGLE_POSITION_CONCENTRATION_THRESHOLD);
         let breakdown = portfolio.value_breakdown();
         let total = breakdown.total;
-        // By lowercase class: the first spelling used, value and count.
+        // The key is the lowercase class. The value holds the name to report,
+        // the total and the number of positions.
         let mut allocation: HashMap<String, (String, Option<Decimal>, usize)> = HashMap::new();
         let mut positions = Vec::new();
         let mut data_quality_flags = Vec::new();

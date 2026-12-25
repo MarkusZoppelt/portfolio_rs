@@ -154,10 +154,12 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Map an [`AppState`] position error: "not found" becomes 404, unusable
-/// values 400, everything else is an internal error.
+/// Convert an [`AppState`] position error to an HTTP error.
+///
+/// An unusable value becomes 400 and an unknown position becomes 404. Every
+/// other error becomes 500.
 fn map_position_error(e: eyre::Report) -> ApiError {
-    if e.is::<crate::error::InvalidPosition>() {
+    if e.is::<crate::error::InvalidPositionError>() {
         bad_request(e)
     } else if e.to_string().contains("position not found") {
         ApiError::NotFound("position not found".to_string())

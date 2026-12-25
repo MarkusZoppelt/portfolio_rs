@@ -39,8 +39,8 @@ jobs:
       - name: Coverage gate
         run: nix develop -c cargo coverage
 
-  # Known vulnerabilities in Cargo.lock (RustSec). Its own job, so a new
-  # advisory never hides the coverage result.
+  # Checks Cargo.lock for known vulnerabilities in the RustSec database. This
+  # is a separate job so that a new advisory does not hide the coverage result.
   audit:
     runs-on: ubuntu-latest
     steps:

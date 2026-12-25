@@ -5,11 +5,20 @@
 
 use thiserror::Error;
 
-/// A position sent to [`crate::state::AppState`] with a value that cannot be
-/// used. The HTTP API answers it with 400.
+/// The error for a new or changed position that contains an unusable value.
+///
+/// [`AppState::add_position`] and [`AppState::update_position`] return it
+/// inside an [`eyre::Report`]. Use [`eyre::Report::downcast_ref`] to tell it
+/// apart from other errors. The HTTP API responds with status 400.
+///
+/// The message contains the reason, for example
+/// `invalid position: assetClass must not be empty`.
+///
+/// [`AppState::add_position`]: crate::state::AppState::add_position
+/// [`AppState::update_position`]: crate::state::AppState::update_position
 #[derive(Debug, Error)]
 #[error("invalid position: {0}")]
-pub struct InvalidPosition(pub String);
+pub struct InvalidPositionError(pub(crate) String);
 
 /// Validation errors for user input in the TUI.
 ///

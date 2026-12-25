@@ -37,9 +37,8 @@ Notes:
   `id` is the array index, kept for older clients.
 - Purchase `price` is the recorded price only; prices estimated from
   historic closes are `null`.
-- Creating or updating a position with an empty `assetClass`, a negative
-  `amount` or `price`, a number beyond ±1e18 or a purchase `date` that is not
-  a date answers `400` with the reason in `error`, and changes nothing.
+- See [Creating and updating positions](#creating-and-updating-positions) for
+  the request format and its rules.
 - Position mutations are persisted back to the portfolio file, except for
   `.gpg` files, which are never rewritten.
 - Live quotes are cached for a short TTL; `POST /api/refresh` bypasses the
@@ -50,3 +49,37 @@ Notes:
   A null or missing `llmApiKey` does not clear a stored key; an empty string
   passed to `AppConfig::set_llm_api_key` (or `AppConfigDto::apply_to`) does.
 
+
+## Creating and updating positions
+
+`POST /api/positions` adds a position:
+
+    curl http://localhost:3000/api/positions \
+      -H 'Content-Type: application/json' \
+      -d '{
+        "name": "World ETF",
+        "ticker": "VWCE.DE",
+        "assetClass": "Stocks",
+        "amount": 2,
+        "purchases": [{"date": "2025-03-01", "quantity": 2, "price": 110.5}]
+      }'
+
+`assetClass`, `amount` and `purchases` are required. Use an empty list if there
+are no purchases. For a purchase, only `quantity` is required, and a sale has a
+negative one.
+
+`PUT /api/positions/{id}` changes only the fields you send. `purchases` always
+replaces the whole list. Fields in the portfolio file that the app does not
+know, such as your own notes, are kept.
+
+The API rejects a request with status `400` in these cases:
+
+- `assetClass` is empty.
+- A number is larger than 1e18 or smaller than -1e18.
+- A purchase `price` is negative.
+- A purchase `date` is not a real date in the form `YYYY-MM-DD`,
+  `YYYY/MM/DD` or `DD-MM-YYYY`, or its year is not between 1800 and 2999.
+
+The response explains the reason, and the portfolio stays unchanged:
+
+    {"error": "invalid position: assetClass must not be empty"}

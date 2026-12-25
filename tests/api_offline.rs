@@ -246,7 +246,7 @@ async fn test_unusable_positions_are_refused_and_not_saved() {
             "PUT",
             "/api/positions/0",
             serde_json::json!({"amount": 1e30}),
-            "invalid position: amount 1000000000000000000000000000000 is negative or out of range",
+            "invalid position: 1000000000000000000000000000000 is out of range",
         ),
     ] {
         let request = json_request(method, path, body);
