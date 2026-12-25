@@ -583,9 +583,6 @@ pub fn build_cli() -> Command {
         )
 }
 
-#[allow(deprecated)]
-pub use crate::deprecated::get_arg_value;
-
 /// Returns the value of the text argument `arg_name`, if the user gave one.
 pub fn arg_value(matches: Option<&ArgMatches>, arg_name: &str) -> Option<String> {
     matches.and_then(|m| m.get_one::<String>(arg_name).cloned())
@@ -829,7 +826,7 @@ mod tests {
     }
 
     #[test]
-    fn test_get_arg_value_existing() {
+    fn test_arg_value_existing() {
         let matches = build_cli().get_matches_from(vec!["portfolio_rs", "--tab", "balances"]);
         assert_eq!(
             arg_value(Some(&matches), "tab"),
@@ -838,13 +835,13 @@ mod tests {
     }
 
     #[test]
-    fn test_get_arg_value_missing() {
+    fn test_arg_value_missing() {
         let matches = build_cli().get_matches_from(vec!["portfolio_rs"]);
         assert_eq!(arg_value(Some(&matches), "FILE"), None);
     }
 
     #[test]
-    fn test_get_arg_value_none_matches() {
+    fn test_arg_value_none_matches() {
         assert_eq!(arg_value(None, "tab"), None);
     }
 
