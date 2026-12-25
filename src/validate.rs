@@ -1,3 +1,5 @@
+//! Checks for portfolio files.
+
 use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
@@ -5,33 +7,47 @@ use crate::money::to_f64;
 use crate::position::{parse_purchase_date, positions_from_str};
 use crate::services::portfolio_loader::load_portfolio_file;
 
+/// How serious a [`ValidationIssue`] is.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub enum ValidationSeverity {
+    /// The position cannot be used as intended. The file is not valid.
     Error,
+    /// The position works, but something about it is unusual.
     Warning,
 }
 
+/// One problem found in a portfolio file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ValidationIssue {
+    /// How serious the problem is.
     pub severity: ValidationSeverity,
+    /// The name of the affected position, or its ticker if it has no name.
     pub position: Option<String>,
+    /// A description of the problem.
     pub message: String,
 }
 
+/// The result of [`validate_portfolio_file`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ValidationReport {
+    /// The path of the checked file.
     pub file_path: String,
+    /// `true` if there are no errors. Warnings do not matter.
     pub valid: bool,
+    /// The number of positions in the file.
     pub position_count: usize,
+    /// All problems, in the order of the positions.
     pub issues: Vec<ValidationIssue>,
+    /// The number of issues with [`ValidationSeverity::Error`].
     pub error_count: usize,
+    /// The number of issues with [`ValidationSeverity::Warning`].
     pub warning_count: usize,
 }
 
-/// Validate a portfolio JSON file and return a structured report.
+/// Validates a portfolio JSON file and returns a structured report.
 ///
 /// Problems in the positions are part of the report. A negative amount is an
 /// error, for example, and a purchase date that cannot be read is a warning.

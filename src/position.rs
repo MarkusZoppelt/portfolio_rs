@@ -1,3 +1,23 @@
+//! Positions, purchases and their values.
+//!
+//! A [`PortfolioPosition`] is one holding in a portfolio file. There are three
+//! kinds:
+//!
+//! - A market position has a ticker. Its value is the quantity times the latest
+//!   price.
+//! - A cash position has no ticker and the asset class `Cash`. Its value is the
+//!   balance.
+//! - A manual position has no ticker and any other asset class, for example a
+//!   house. Its value is the amount in the file.
+//!
+//! # Currencies
+//!
+//! Prices are in the currency of the quote. Values and invested amounts are in
+//! the base currency of the user. Purchase prices are converted with the
+//! current exchange rate, because past rates are not known.
+//!
+//! Functions return `None` for a profit or cost that is not known.
+
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -34,14 +54,14 @@ type FetchedHistory = (DateTime<Utc>, Arc<yahoo::YResponse>);
 static HISTORIC_CACHE: Cache<HistoryKey, FetchedHistory> = LazyLock::new(Default::default);
 static NAME_CACHE: Cache<String, String> = LazyLock::new(Default::default);
 
-/// Remembers a fetched value so a later failed fetch can fall back to it.
+/// Stores a fetched value, so that a later failed request can use it.
 fn remember<K: Eq + Hash, V>(cache: &Mutex<HashMap<K, V>>, key: K, value: V) {
     if let Ok(mut cache) = cache.lock() {
         cache.insert(key, value);
     }
 }
 
-/// The remembered value for `key`, or `err` when there is none.
+/// Returns the stored value for `key`, or `err` if there is none.
 fn recall<K, Q, V, E>(cache: &Mutex<HashMap<K, V>>, key: &Q, err: E) -> Result<V, E>
 where
     K: Eq + Hash + Borrow<Q>,
@@ -55,17 +75,23 @@ where
         .ok_or(err)
 }
 
-/// How an unpriced position's value was estimated.
+/// How the value of a position without a price was estimated.
+///
+/// The estimate only shows how much is missing from a total. It is never part
+/// of the total.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExcludedBasis {
+    /// The last known price, which may be old.
     LastPrice,
+    /// The purchase cost of the position.
     CostBasis,
-    /// Cost basis with no currency anywhere (no quote, no cache entry, no
-    /// recorded `Currency`): assumed to be in the base currency.
+    /// The purchase cost of a position whose currency is not known. It is
+    /// assumed to be in the base currency.
     CostBasisAssumedBase,
 }
 
 impl ExcludedBasis {
+    /// Returns the name that the MCP server uses, such as `last_price`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LastPrice => "last_price",
@@ -75,26 +101,37 @@ impl ExcludedBasis {
     }
 }
 
+/// A purchase or sale of a position.
+///
+/// A sale has a negative quantity.
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Purchase {
-    // Optional ISO date string (e.g., 2024-01-15)
+    /// The date as written in the file, normally `YYYY-MM-DD`.
+    ///
+    /// Use [`parse_purchase_date`] to read it.
     pub date: Option<String>,
-    /// Money and quantities are [`Decimal`], read and written as JSON numbers.
+    /// The number of units. Negative for a sale.
     #[serde(with = "rust_decimal::serde::float")]
     pub quantity: Decimal,
+    /// The price per unit in the currency of the quote.
     #[serde(default, with = "rust_decimal::serde::float_option")]
     pub price: Option<Decimal>,
+    /// The fees for the whole purchase.
     #[serde(default, with = "rust_decimal::serde::float_option")]
     pub fees: Option<Decimal>,
-    /// Historic close filled in for a missing price. Used for calculations,
-    /// never serialized, so guesses are not saved back to the file.
+    /// The closing price on the date of the purchase, if no price was recorded.
+    ///
+    /// It is used for calculations and never saved to the file.
     #[serde(skip)]
     pub estimated_price: Option<Decimal>,
 }
 
 impl Purchase {
-    /// The recorded price, or the estimated close when none was recorded.
+    /// Returns the price to calculate with.
+    ///
+    /// This is the recorded price if it is positive. Otherwise it is the
+    /// estimated price, if there is one.
     pub fn effective_price(&self) -> Option<Decimal> {
         match self.price {
             Some(p) if p > Decimal::ZERO => Some(p),
@@ -102,8 +139,10 @@ impl Purchase {
         }
     }
 
-    /// The price to show to API clients: the recorded price, or `None` when
-    /// [`Purchase::effective_price`] would fall back to an estimate.
+    /// Returns the price to show to the user.
+    ///
+    /// This is only the recorded price. Returns `None` if
+    /// [`Purchase::effective_price`] would return an estimate.
     pub fn recorded_price(&self) -> Option<Decimal> {
         match self.price {
             Some(p) if p > Decimal::ZERO => Some(p),
@@ -113,33 +152,44 @@ impl Purchase {
     }
 }
 
-/// Whether a ticker position has a usable market quote.
+/// Whether a market position has a usable price.
 ///
-/// Defaults to [`PriceStatus::Live`] so deserialization does not mark every
-/// holding unavailable before quotes are loaded. A ticker position still has
-/// no market price until `last_spot` is positive; see
-/// [`PortfolioPosition::has_market_price`].
+/// A new position is [`PriceStatus::Live`], even before a quote was loaded. Use
+/// [`PortfolioPosition::has_market_price`] to check whether it really has a
+/// price.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PriceStatus {
+    /// The price is usable, or no quote was requested yet.
     #[default]
     Live,
+    /// No quote could be loaded.
     Unavailable,
-    /// A quote exists, but it is in a foreign currency and no FX rate to the
-    /// base currency could be loaded. Excluded from totals, never mixed in.
+    /// There is a quote in a foreign currency, but no exchange rate for it. The
+    /// position is not part of any total.
     FxUnavailable,
 }
 
-/// Yahoo FX symbol and scale needed to convert `quote_ccy` into `base`.
+/// Returns the Yahoo symbol and the factor to convert `quote_ccy` into `base`.
 ///
-/// An empty symbol with a scale (e.g. base GBP, quote `GBp`) means "no FX
-/// request, multiply by the scale".
+/// The price of the symbol is the amount of quote currency for one unit of
+/// `base`. The exchange rate is the factor divided by that price.
 ///
-/// Returns `None` when no conversion is needed (same currency, compared
-/// case-insensitively after normalising minor units, or empty input). Otherwise
-/// returns `("{BASE}{QUOTE}=X", scale)`; that symbol's price is QUOTE per 1 BASE,
-/// so the position's rate is `scale / fx_price` base units per quote unit.
-/// Yahoo minor units are normalised: `GBp`/`GBX` -> GBP, `ZAc` -> ZAR,
-/// `ILA` -> ILS, each with scale 0.01.
+/// The factor is 0.01 for prices in a smaller unit, such as British pence
+/// (`GBp`), and 1 for everything else. The symbol is empty if both are the same
+/// currency and only the unit differs. The factor alone is the exchange rate
+/// then.
+///
+/// Returns `None` if no conversion is needed or one of the currencies is empty.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::position::fx_symbol;
+///
+/// assert_eq!(fx_symbol("EUR", "USD"), Some(("EURUSD=X".to_string(), 1.0)));
+/// assert_eq!(fx_symbol("GBP", "GBp"), Some((String::new(), 0.01)));
+/// assert_eq!(fx_symbol("EUR", "eur"), None);
+/// ```
 pub fn fx_symbol(base: &str, quote_ccy: &str) -> Option<(String, f64)> {
     let base = base.trim().to_uppercase();
     let quote_ccy = quote_ccy.trim();
@@ -163,104 +213,135 @@ pub fn fx_symbol(base: &str, quote_ccy: &str) -> Option<(String, f64)> {
     Some((format!("{base}{major}=X"), scale))
 }
 
-/// Derived, never persisted.
+/// Facts about the current quote of a position. They are never saved.
 #[derive(Debug, Clone, Default)]
 pub struct PositionRuntime {
-    /// Price (or FX rate) as-of older than the stale threshold.
+    /// The price or the exchange rate is older than the user allows.
     pub stale: bool,
-    /// As-of of the FX rate used, when it came from the cache.
+    /// The date of the exchange rate, if it came from the cache.
     pub fx_as_of: Option<String>,
-    /// The excluded estimate uses a cache entry past max-age (or with the
-    /// cache fallback disabled); its as-of date (or "unknown").
+    /// The date of the old price that an estimate is based on, or `unknown`.
+    ///
+    /// Only set if [`PortfolioPosition::excluded_estimate`] uses a price that
+    /// is too old to count as current.
     pub estimate_assumed_as_of: Option<String>,
-    /// The excluded cost-basis estimate converts a foreign purchase cost at
-    /// the current FX rate (Finance N4).
+    /// The estimate converts a foreign purchase cost with the current exchange
+    /// rate.
     pub estimate_current_fx: bool,
 }
 
+/// One holding in a portfolio.
+///
+/// Create positions with [`positions_from_str`], and load their prices with
+/// [`handle_position_with`] or
+/// [`create_live_portfolio`](crate::create_live_portfolio).
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::position::positions_from_str;
+///
+/// let json = r#"[{"Name": "Savings", "AssetClass": "Cash", "Amount": 250.0}]"#;
+/// let positions = positions_from_str(json)?;
+/// assert_eq!(positions[0].display_name(), "Savings");
+/// assert_eq!(positions[0].balance(), 250.0);
+/// # Ok::<(), eyre::Report>(())
+/// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct PortfolioPosition {
-    /// Stable id (`pos_<uuid>`). Optional in the file; derived deterministically
-    /// from the position content when absent (see `derived_position_id`).
+    /// The stable id (`pos_<uuid>`), if the file contains one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) id: Option<String>,
+    /// The name, if the file contains one or a quote provided it.
     pub(crate) name: Option<String>,
+    /// The ticker symbol. Cash and manual positions have none.
     pub(crate) ticker: Option<String>,
+    /// The asset class, such as `Stocks` or `Cash`.
     pub(crate) asset_class: String,
+    /// The `Amount` field of the file.
     #[serde(with = "rust_decimal::serde::float")]
     pub(crate) amount: Decimal,
 
-    /// Optional recorded quote currency (e.g. `USD`). Only used to convert
-    /// the cost basis of a position that has no price at all.
+    /// The currency of the purchase prices, if the file contains one.
+    ///
+    /// It is only used to estimate a position that has no quote at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) currency: Option<String>,
 
-    // Not persisted. Derived flags (staleness, estimate assumptions).
+    /// Not saved. See [`PositionRuntime`].
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) runtime: PositionRuntime,
 
+    /// Not saved. The latest price in the currency of the quote.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) last_spot: Decimal,
 
-    // Not persisted. Defaults to Live; ticker positions are unpriced until a quote lands.
+    /// Not saved. Whether the price is usable.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) price_status: PriceStatus,
 
-    // Not persisted. Currency of `last_spot` as reported by Yahoo (None = unknown,
-    // treated as the base currency).
+    /// Not saved. The currency of the quote. `None` counts as the base
+    /// currency.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) price_currency: Option<String>,
 
-    // Not persisted. Provider timestamp of `last_spot` (RFC 3339), if reported.
+    /// Not saved. The time of the quote as an RFC 3339 string.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) price_as_of: Option<String>,
 
-    // Not persisted. Where `last_spot` came from; None when unpriced.
+    /// Not saved. Where the price came from.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) price_source: Option<crate::services::quotes::PriceSource>,
 
-    // Not persisted. Whether the FX rate came from the last-known-price cache.
+    /// Not saved. Whether the exchange rate came from the cache.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) fx_from_cache: bool,
 
-    // Not persisted. Estimated base value of an unpriced position (last
-    // cached price at any age, else cost basis) and which basis was used.
-    // Only used to size what is excluded from totals, never as a value.
+    /// Not saved. The estimated value of a position without a price, in the
+    /// base currency.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) excluded_estimate: Option<(Decimal, ExcludedBasis)>,
 
-    // Not persisted. Base-currency units per 1 unit of `price_currency`.
-    // None means no conversion (same currency or unknown).
+    /// Not saved. The value of one unit of the quote currency in the base
+    /// currency. `None` if no conversion is needed or the rate is not known.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) fx_rate: Option<Decimal>,
 
-    // Optional list of historical purchases to compute cost basis and PnL
+    /// The purchases and sales, in the order of the file.
     #[serde(default)]
     pub(crate) purchases: Vec<Purchase>,
 
-    // Previous close used to compute daily variation
+    /// Not saved. The closing price of the previous trading day.
     #[serde(skip_serializing, skip_deserializing)]
     pub(crate) previous_close: Option<Decimal>,
 }
 
-/// A new stable position id: `pos_` + a time-ordered UUID v7 (encodes only creation time).
+/// Creates a new unique position id.
+///
+/// It starts with `pos_`. The rest contains only the creation time and random
+/// data.
 pub fn new_position_id() -> String {
     format!("pos_{}", uuid::Uuid::now_v7().simple())
 }
 
-/// Namespace for ids derived from position content (fixed, never change it).
+/// The namespace for ids that are derived from a position. Never change it, or
+/// all derived ids change.
 const POSITION_ID_NAMESPACE: uuid::Uuid =
     uuid::Uuid::from_u128(0x7c1e_4a5b_9d2f_4e60_8b3a_1f0c_d5e2_9a47);
 
-/// A deterministic id for a position that has no stored `Id`: `pos_` + a
-/// UUID v5. Market positions are keyed by ticker and asset class only, so
-/// renaming a position or adding a purchase keeps its id. Positions without a
-/// ticker (cash, manual) have nothing better than name, asset class and the
-/// first purchase (date and quantity). `occurrence` separates otherwise
-/// identical positions. The same file always yields the same ids, so read-only
-/// readers (MCP, API before the first save) stay stable across restarts.
-/// Stored ids always win (see [`ensure_position_ids`]).
+/// Calculates the id of a position that has none in the file.
+///
+/// The same input always gives the same id. This way, a program that only reads
+/// the file sees the same ids each time.
+///
+/// - With a ticker, the id depends on the ticker and the asset class. The user
+///   can rename the position or add purchases without changing it.
+/// - Without a ticker, it depends on the name, the asset class and the date and
+///   quantity of `first_purchase`.
+///
+/// `occurrence` tells apart positions that are otherwise the same. The first
+/// one is 0.
 pub fn derived_position_id(
     name: Option<&str>,
     ticker: Option<&str>,
@@ -296,8 +377,10 @@ pub fn derived_position_id(
     )
 }
 
-/// Give every position without an id a deterministic one (see
-/// [`derived_position_id`]). Stored ids always win. Returns whether any changed.
+/// Gives an id to every position that has none.
+///
+/// Existing ids are never changed. Returns `true` if any position was changed.
+/// See [`derived_position_id`] for how the ids are made.
 pub fn ensure_position_ids(positions: &mut [PortfolioPosition]) -> bool {
     let keyed: Vec<(String, usize)> = {
         let mut seen: std::collections::HashMap<String, usize> = Default::default();
@@ -346,7 +429,10 @@ pub fn ensure_position_ids(positions: &mut [PortfolioPosition]) -> bool {
     changed
 }
 
-/// [`ensure_position_ids`] on raw JSON objects, keeping every other field as is.
+/// Gives an id to every position in raw JSON that has none.
+///
+/// This works like [`ensure_position_ids`] and keeps all other fields,
+/// including unknown ones.
 pub fn ensure_json_position_ids(positions: &mut [serde_json::Value]) -> bool {
     let mut seen: std::collections::HashMap<String, usize> = Default::default();
     let mut changed = false;
@@ -380,7 +466,10 @@ pub fn ensure_json_position_ids(positions: &mut [serde_json::Value]) -> bool {
 }
 
 impl PortfolioPosition {
-    /// Stable id, if the position has been written since ids were introduced.
+    /// Returns the stable id, which starts with `pos_`.
+    ///
+    /// Returns `None` if the position was read from a file without ids. See
+    /// [`ensure_position_ids`].
     pub fn id(&self) -> Option<&str> {
         self.id.as_deref()
     }
@@ -389,6 +478,10 @@ impl PortfolioPosition {
         self.last_spot = dec(last_spot);
     }
 
+    /// Returns a name to show to the user.
+    ///
+    /// This is the name, or the ticker if there is no name, or `Unknown` if
+    /// there is neither.
     pub fn display_name(&self) -> &str {
         if let Some(name) = &self.name {
             name
@@ -399,15 +492,21 @@ impl PortfolioPosition {
         }
     }
 
+    /// Returns the asset class, such as `Stocks` or `Cash`.
     pub fn asset_class(&self) -> &str {
         &self.asset_class
     }
 
+    /// Returns the current value in the base currency.
+    ///
+    /// Returns 0 if a market position has no usable price. Use
+    /// [`PortfolioPosition::has_market_price`] to tell this apart from a
+    /// position that is worth nothing.
     pub fn balance(&self) -> f64 {
         to_f64(self.balance_dec())
     }
 
-    /// Market value in the base currency (see [`Self::balance`]).
+    /// Returns [`PortfolioPosition::balance`] as a [`Decimal`].
     pub fn balance_dec(&self) -> Decimal {
         if let Some(_ticker) = &self.ticker {
             // An unavailable quote or FX rate is not a real zero-value holding. Never guess.
@@ -421,19 +520,35 @@ impl PortfolioPosition {
         }
     }
 
-    /// Value of the held quantity at `price`, in the base currency.
+    /// Returns the value of the position in the base currency if one unit cost
+    /// `price`.
     ///
-    /// `price` is in the quote currency and is converted with the current
-    /// exchange rate.
+    /// `price` is in the currency of the quote.
     pub(crate) fn value_at(&self, price: Decimal) -> Decimal {
         price
             .saturating_mul(self.quantity_dec())
             .saturating_mul(self.fx_factor_dec())
     }
 
-    /// The data-format amount: the sum of purchase quantities, or `Amount`
-    /// without purchases (units for a ticker, the balance for cash, the value
-    /// for a manual holding). See [`Self::quantity_dec`] for the quantity.
+    /// Returns the amount as defined by the file format.
+    ///
+    /// This is the sum of the purchase quantities, or the `Amount` field if
+    /// there are no purchases. For cash it is the balance, and for a manual
+    /// position it is the value. Use [`PortfolioPosition::quantity_dec`] for
+    /// the number of units.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use portfolio_rs::position::positions_from_str;
+    ///
+    /// let json = r#"[{"Name": "Fund", "Ticker": "FAKE", "AssetClass": "Stocks", "Amount": 1,
+    ///                 "Purchases": [{"Quantity": 5}, {"Quantity": -2}]}]"#;
+    /// let positions = positions_from_str(json)?;
+    /// // Five units were bought and two were sold.
+    /// assert_eq!(positions[0].amount(), 3.0);
+    /// # Ok::<(), eyre::Report>(())
+    /// ```
     pub fn amount(&self) -> f64 {
         to_f64(self.amount_dec())
     }
@@ -446,10 +561,11 @@ impl PortfolioPosition {
         }
     }
 
-    /// Held quantity: the sum of purchase quantities, or `Amount` without
-    /// purchases. A manual holding (no ticker, not cash) without purchases
-    /// is one item valued at `Amount`, so its quantity is 1. Valuation never
-    /// uses this for manual holdings: their value is always `Amount`.
+    /// Returns the number of units.
+    ///
+    /// This is the sum of the purchase quantities, or the `Amount` field if
+    /// there are no purchases. A manual position without purchases counts as
+    /// one unit.
     pub fn quantity_dec(&self) -> Decimal {
         if self.purchases.is_empty() && self.ticker.is_none() && !self.is_cash() {
             Decimal::ONE
@@ -458,96 +574,122 @@ impl PortfolioPosition {
         }
     }
 
+    /// Returns the ticker symbol, if the position has one.
     pub fn ticker(&self) -> Option<&str> {
         self.ticker.as_deref()
     }
 
-    /// Cash: no ticker and asset class "cash", compared case-insensitively.
+    /// Returns `true` for a cash position.
+    ///
+    /// It has no ticker and the asset class `Cash`, in upper or lower case.
     pub fn is_cash(&self) -> bool {
         self.ticker.is_none() && self.asset_class.eq_ignore_ascii_case("cash")
     }
 
+    /// Returns the name, if the position has one.
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
+    /// Sets the `Amount` field.
+    ///
+    /// This has no effect on [`PortfolioPosition::amount`] if there are
+    /// purchases.
     pub fn set_amount(&mut self, amount: f64) {
         self.amount = dec(amount);
     }
 
-    /// Latest price in the quote currency ([`Self::price_currency`]), not converted.
+    /// Returns the latest price in the currency of the quote, or 0 if there is
+    /// none.
     pub fn market_price(&self) -> f64 {
         to_f64(self.last_spot)
     }
 
-    /// Currency of [`Self::market_price`] as reported by the quote, if known.
+    /// Returns the currency of [`PortfolioPosition::market_price`], if it is
+    /// known.
     pub fn price_currency(&self) -> Option<&str> {
         self.price_currency.as_deref()
     }
 
-    /// When the provider says the current price was set (RFC 3339), if known.
+    /// Returns the time of the latest price as an RFC 3339 string, if it is
+    /// known.
     pub fn price_as_of(&self) -> Option<&str> {
         self.price_as_of.as_deref()
     }
 
-    /// live | cache | fixture for a priced market position, None otherwise.
-    /// Estimated base value while unpriced; see `excluded_estimate`.
+    /// Returns the estimated value in the base currency, if the position has no
+    /// price.
+    ///
+    /// The estimate only shows how much is missing from a total. Do not use it
+    /// as the value of the position.
     pub fn excluded_estimate(&self) -> Option<(Decimal, ExcludedBasis)> {
         self.excluded_estimate
     }
 
+    /// Returns where the latest price came from, or `None` if there is no price.
     pub fn price_source(&self) -> Option<crate::services::quotes::PriceSource> {
         self.price_source
     }
 
-    /// The price or FX rate is older than the stale threshold (see
-    /// [`mark_stale`]). Coming from the cache alone is not stale.
+    /// Returns `true` if the price or the exchange rate is too old.
+    ///
+    /// See [`mark_stale`]. A price from the cache is not stale just because it
+    /// was cached.
     pub fn is_stale(&self) -> bool {
         self.runtime.stale
     }
 
-    /// As-of date of an assumed (expired-cache) excluded estimate.
+    /// Returns the date of the old price behind
+    /// [`PortfolioPosition::excluded_estimate`].
+    ///
+    /// Returns `unknown` if the price has no date, and `None` if the estimate
+    /// does not use an old price.
     pub fn estimate_assumed_as_of(&self) -> Option<&str> {
         self.runtime.estimate_assumed_as_of.as_deref()
     }
 
-    /// Base-currency units per 1 unit of the quote currency, if a conversion applies.
+    /// Returns the value of one unit of the quote currency in the base currency.
+    ///
+    /// Returns `None` if no conversion is needed or the rate is not known.
     pub fn fx_rate(&self) -> Option<f64> {
         self.fx_rate.map(to_f64)
     }
 
-    /// True when purchase costs can be expressed in the base currency: no
-    /// ticker (entered in base), or a known quote currency with a usable FX
-    /// rate (a live quote without a currency counts as base). Without it
-    /// [`Self::total_invested`] is `None` rather than a
-    /// foreign amount labelled as base currency.
+    /// Returns `true` if purchase prices can be converted to the base currency.
+    ///
+    /// If not, [`PortfolioPosition::total_invested`] returns `None`.
     pub fn invested_fx_known(&self) -> bool {
         self.ticker.is_none()
             || (self.price_status != PriceStatus::FxUnavailable
                 && (self.price_currency.is_some() || self.has_market_price()))
     }
 
-    /// True when the cost basis is converted with today's FX rate (a foreign
-    /// quote currency), not the rate on the purchase date.
+    /// Returns `true` if the invested amount was converted from a foreign
+    /// currency.
+    ///
+    /// The conversion uses the current exchange rate and not the one on the day
+    /// of the purchase.
     pub fn cost_basis_at_current_fx(&self) -> bool {
         (self.fx_rate.is_some() && self.total_invested_dec().is_some())
             || self.runtime.estimate_current_fx
     }
 
-    /// [`Self::fx_rate`], or 1 when no conversion applies.
+    /// Returns the factor from the quote currency to the base currency.
+    ///
+    /// This is 1 if no conversion is needed or the rate is not known.
     pub fn fx_factor_dec(&self) -> Decimal {
         self.fx_rate.unwrap_or(Decimal::ONE)
     }
 
+    /// Returns whether the price is usable.
     pub fn price_status(&self) -> PriceStatus {
         self.price_status
     }
 
-    /// True for ticker-less holdings, and for ticker holdings only when a live
-    /// quote produced a positive price.
-    /// True when a quote arrived for this ticker, even if its FX rate did
-    /// not: the native price (in [`Self::price_currency`]) is known, only
-    /// base-currency values are not.
+    /// Returns `true` if there is a price in the currency of the quote.
+    ///
+    /// This is also the case if the exchange rate is missing. The value in the
+    /// base currency is not known then.
     pub fn has_native_price(&self) -> bool {
         self.ticker.is_some()
             && matches!(
@@ -557,8 +699,11 @@ impl PortfolioPosition {
             && self.last_spot > Decimal::ZERO
     }
 
-    /// Day change in the quote currency; unlike
-    /// [`Self::daily_variation_percent`] also known without an FX rate.
+    /// Returns the change since the previous close in percent, in the currency
+    /// of the quote.
+    ///
+    /// Unlike [`PortfolioPosition::daily_variation_percent`], this also works
+    /// without an exchange rate.
     pub fn native_daily_variation_percent(&self) -> Option<f64> {
         if !self.has_native_price() {
             return None;
@@ -566,6 +711,11 @@ impl PortfolioPosition {
         percent_change(self.last_spot, self.previous_close?).map(to_f64)
     }
 
+    /// Returns `true` if the value of the position is known.
+    ///
+    /// Cash and manual positions always have a value. A market position needs a
+    /// positive price and, if the quote is in a foreign currency, an exchange
+    /// rate.
     pub fn has_market_price(&self) -> bool {
         if self.ticker.is_none() {
             return true;
@@ -573,20 +723,26 @@ impl PortfolioPosition {
         self.price_status == PriceStatus::Live && self.last_spot > Decimal::ZERO
     }
 
-    /// Market value in the base currency.
+    /// Returns the current value in the base currency.
+    ///
+    /// This is the same as [`PortfolioPosition::balance`].
     pub fn market_value(&self) -> f64 {
         self.balance()
     }
 
-    /// Average purchase cost per unit in the quote currency (shown next to
-    /// [`Self::market_price`]).
+    /// Returns the average purchase price per unit, including fees, in the
+    /// currency of the quote.
+    ///
+    /// Sales do not change it. Returns `None` if the price of any purchase is
+    /// not known.
     pub fn average_cost(&self) -> Option<f64> {
         self.average_cost_dec().map(to_f64)
     }
 
-    /// True when there are purchases and every buy (positive quantity) has a
-    /// positive recorded or estimated price. Without that, cost basis and PnL
-    /// are unknown rather than partial.
+    /// Returns `true` if there is at least one purchase and each one has a
+    /// price.
+    ///
+    /// An estimated price counts as well. Sales are ignored.
     pub fn has_complete_cost_basis(&self) -> bool {
         let mut buys = self
             .purchases
@@ -600,8 +756,7 @@ impl PortfolioPosition {
             })
     }
 
-    /// [`Self::average_cost`] as a [`Decimal`]: buy cost (incl. fees) over
-    /// bought quantity. Sells (negative quantities) leave it unchanged.
+    /// Returns [`PortfolioPosition::average_cost`] as a [`Decimal`].
     pub fn average_cost_dec(&self) -> Option<Decimal> {
         if !self.has_complete_cost_basis() {
             return None;
@@ -621,18 +776,20 @@ impl PortfolioPosition {
         div(cost, quantity)
     }
 
-    /// Total invested amount in the base currency.
+    /// Returns the purchase cost of the units that are still held, in the base
+    /// currency.
     ///
-    /// Purchase prices are interpreted as quote-currency prices (as filled from
-    /// Yahoo history) and converted at the CURRENT FX rate. This is an
-    /// approximation: it ignores FX moves since purchase.
+    /// Sold units are removed at the average cost. Foreign currencies are
+    /// converted with the current exchange rate, so the result does not show
+    /// gains or losses from past currency changes.
+    ///
+    /// Returns `None` if the price of any purchase or the exchange rate is not
+    /// known.
     pub fn total_invested(&self) -> Option<f64> {
         self.total_invested_dec().map(to_f64)
     }
 
-    /// [`Self::total_invested`] as a [`Decimal`]: cost basis of the held
-    /// quantity, with sells taken out at average cost. `None` when any buy
-    /// lacks a price (see [`Self::has_complete_cost_basis`]).
+    /// Returns [`PortfolioPosition::total_invested`] as a [`Decimal`].
     pub fn total_invested_dec(&self) -> Option<Decimal> {
         if !self.invested_fx_known() {
             return None;
@@ -641,11 +798,15 @@ impl PortfolioPosition {
         (invested > Decimal::ZERO).then_some(invested)
     }
 
+    /// Returns the unrealized profit or loss in the base currency.
+    ///
+    /// This is the current value minus [`PortfolioPosition::total_invested`].
+    /// Returns `None` if one of them is not known.
     pub fn pnl(&self) -> Option<f64> {
         self.pnl_dec().map(to_f64)
     }
 
-    /// [`Self::pnl`] as a [`Decimal`].
+    /// Returns [`PortfolioPosition::pnl`] as a [`Decimal`].
     pub fn pnl_dec(&self) -> Option<Decimal> {
         if !self.has_market_price() {
             return None;
@@ -654,6 +815,9 @@ impl PortfolioPosition {
         Some(self.balance_dec().saturating_sub(invested))
     }
 
+    /// Returns the unrealized profit or loss in percent of the invested amount.
+    ///
+    /// Returns `None` if [`PortfolioPosition::pnl`] does.
     pub fn historic_variation_percent(&self) -> Option<f64> {
         if !self.has_market_price() {
             return None;
@@ -661,8 +825,10 @@ impl PortfolioPosition {
         percent_change(self.balance_dec(), self.total_invested_dec()?).map(to_f64)
     }
 
-    /// Base-currency value at the previous close (current quantity and FX
-    /// rate), or the current value when no daily change is known.
+    /// Returns the value at the previous close in the base currency.
+    ///
+    /// This uses the current quantity and exchange rate. Returns the current
+    /// value if the previous close is not known.
     pub fn previous_day_value_dec(&self) -> Decimal {
         let value = self.balance_dec();
         match (self.daily_variation_percent(), self.previous_close) {
@@ -673,13 +839,19 @@ impl PortfolioPosition {
         }
     }
 
-    /// Base-currency change since the previous close, if a daily change is known.
+    /// Returns the change in value since the previous close, in the base
+    /// currency.
+    ///
+    /// Returns `None` if the previous close or the current price is not known.
     pub fn day_pnl_dec(&self) -> Option<Decimal> {
         self.daily_variation_percent()?;
         let previous = self.previous_day_value_dec();
         Some(self.balance_dec().saturating_sub(previous))
     }
 
+    /// Returns the change since the previous close in percent.
+    ///
+    /// Returns `None` if the previous close or the current price is not known.
     pub fn daily_variation_percent(&self) -> Option<f64> {
         if !self.has_market_price() {
             return None;
@@ -687,10 +859,13 @@ impl PortfolioPosition {
         percent_change(self.last_spot, self.previous_close?).map(to_f64)
     }
 
+    /// Returns the purchases and sales, in the order of the file.
     pub fn purchases(&self) -> &[Purchase] {
         &self.purchases
     }
 
+    /// Returns the closing price of the previous trading day, in the currency of
+    /// the quote.
     pub fn previous_close(&self) -> Option<f64> {
         self.previous_close.map(to_f64)
     }
@@ -725,25 +900,32 @@ impl PortfolioPosition {
     }
 }
 
+/// Reads positions from the JSON text of a portfolio file.
+///
+/// This does not load any prices.
+///
+/// # Errors
+///
+/// Returns an error if `data` is not a valid list of positions.
 pub fn positions_from_str(data: &str) -> Result<Vec<PortfolioPosition>> {
     serde_json::from_str::<Vec<PortfolioPosition>>(data)
         .wrap_err("failed to parse portfolio JSON - data is not well-formatted")
 }
 
-/// Calendar date of a bar timestamp in the exchange's time zone.
+/// Returns the date of a timestamp in the time zone of the exchange.
 fn exchange_date(response: &yahoo::YResponse, timestamp: i64) -> Option<NaiveDate> {
     let offset = response.metadata().map_or(0, |m| i64::from(m.gmtoffset));
     Some(DateTime::from_timestamp(timestamp + offset, 0)?.date_naive())
 }
 
-/// Previous close from a multi-day daily chart, as seen at `now`: the newest
-/// bar with a positive close dated before today (exchange time).
+/// Returns the previous close as seen at `now`.
 ///
-/// `quotes()` drops all-null bars, so taking the second-to-last bar skipped a
-/// day whenever today's bar was still empty. Dating the bars avoids that and
-/// also works before today's bar exists. Meta `chartPreviousClose` is not
-/// used: it is the close before the chart range start, not before today.
-/// `None` when no bar precedes today.
+/// This is the newest positive close from before today, in the time zone of the
+/// exchange. Going by the date also works while the exchange has not published
+/// a price for today yet.
+///
+/// Returns `None` if there is no earlier close. The `chartPreviousClose` field
+/// of the response is not used, because it belongs to the start of the chart.
 fn previous_close_at(response: &yahoo::YResponse, now: DateTime<Utc>) -> Option<f64> {
     let today = exchange_date(response, now.timestamp())?;
     let quotes = response.quotes().ok()?;
@@ -757,7 +939,7 @@ fn previous_close_at(response: &yahoo::YResponse, now: DateTime<Utc>) -> Option<
 /// The years that [`parse_purchase_date`] accepts.
 const VALID_PURCHASE_YEARS: std::ops::RangeInclusive<i32> = 1800..=2999;
 
-/// Parse the date of a purchase and return midnight UTC on that day.
+/// Parses the date of a purchase and returns midnight UTC on that day.
 ///
 /// The accepted formats are `YYYY-MM-DD`, `YYYY/MM/DD` and `DD-MM-YYYY`.
 /// Spaces before and after the date are ignored.
@@ -788,7 +970,7 @@ pub fn parse_purchase_date(date_str: &str) -> Option<DateTime<Utc>> {
         .single()
 }
 
-/// `[from, to]` as `time` timestamps for the Yahoo client.
+/// Converts a time range to the types that the Yahoo client needs.
 fn offset_range(from: DateTime<Utc>, to: DateTime<Utc>) -> (OffsetDateTime, OffsetDateTime) {
     // Valid chrono timestamps are always valid OffsetDateTime timestamps.
     let convert = |t: DateTime<Utc>| {
@@ -802,17 +984,13 @@ fn positive_finite(price: f64) -> bool {
     price.is_finite() && price > 0.0
 }
 
-/// Latest price and its unix timestamp from a Yahoo chart response.
+/// Returns the latest price in a Yahoo response and its Unix timestamp.
 ///
-/// The bar candidate is the newest bar with a positive close. `quotes()`
-/// already drops bars whose fields are all null; a wholly missing OHLCV array
-/// makes it fail, which counts as "no bars", not as a failed fetch.
+/// This is normally the newest positive close. Exchanges with little trading
+/// often report the latest trade only as `regularMarketPrice`. That price is
+/// used if it is newer or if there is no close.
 ///
-/// Thin venues often publish today's trade only in `meta.regularMarketPrice`
-/// while the newest daily bar is still null. That meta price wins when there
-/// is no bar, or when its `regularMarketTime` is newer than the bar.
-///
-/// Staleness is not decided here: [`mark_stale`] applies the age threshold.
+/// This does not check whether the price is too old. See [`mark_stale`].
 fn latest_price(response: &yahoo::YResponse) -> Option<(f64, i64)> {
     let bar = response.quotes().ok().and_then(|quotes| {
         quotes
@@ -832,7 +1010,7 @@ fn latest_price(response: &yahoo::YResponse) -> Option<(f64, i64)> {
     }
 }
 
-/// The [`Quote`] for an already fetched chart response.
+/// Creates a [`Quote`] from a Yahoo response.
 fn quote_from_response(symbol: &str, response: &yahoo::YResponse) -> Result<Quote, QuoteError> {
     let (price, ts) =
         latest_price(response).ok_or_else(|| QuoteError::Unavailable(symbol.to_string()))?;
@@ -847,8 +1025,7 @@ fn quote_from_response(symbol: &str, response: &yahoo::YResponse) -> Result<Quot
     })
 }
 
-/// Remember a successful fetch under `key`, or fall back to the value
-/// remembered for it when the fetch failed.
+/// Stores a successful result, or returns the last stored one after a failure.
 fn remember_or_recall<K, V, E>(
     cache: &Mutex<HashMap<K, V>>,
     key: K,
@@ -867,7 +1044,8 @@ where
     }
 }
 
-/// [`Quote`] from a latest-quotes fetch (or the last good response).
+/// Creates a quote from a Yahoo response, or from the last good one after a
+/// failure.
 fn latest_from(
     symbol: &str,
     fetched: Result<yahoo::YResponse, yahoo::YahooError>,
@@ -877,9 +1055,10 @@ fn latest_from(
     quote_from_response(symbol, &response)
 }
 
-/// Previous close (as seen at `now`) from a 7-day history fetch, or the
-/// last good one when the fetch failed. A fetched chart without a previous
-/// close is an error, not a cache fallback.
+/// Returns the previous close as seen at `now`.
+///
+/// If the request failed, this is the last known one. A response without a
+/// previous close is an error.
 fn previous_close_from(
     symbol: &str,
     fetched: Result<yahoo::YResponse, yahoo::YahooError>,
@@ -894,7 +1073,7 @@ fn previous_close_from(
     prev_close.map_err(|e| QuoteError::Provider(e.to_string()))
 }
 
-/// Return the cached price history of a range if its prices are final.
+/// Returns the cached price history of a range if its prices are final.
 ///
 /// Prices are final when they were fetched more than a day after the range
 /// ended. An earlier response may contain a price from the middle of a trading
@@ -915,8 +1094,8 @@ fn settled_history(
     (is_final && has_prices).then_some(history)
 }
 
-/// A `[from, to]` history fetched at `now`, or the last good one for the same
-/// range.
+/// Stores a price history that was fetched at `now`. If the request failed,
+/// return the last one for the same range.
 fn history_from(
     ticker: &str,
     from: DateTime<Utc>,
@@ -929,7 +1108,8 @@ fn history_from(
     remember_or_recall(&HISTORIC_CACHE, key, fetched).map(|(_, history)| history)
 }
 
-/// Daily bars of a history, dated in the exchange's local time zone.
+/// Converts a price history to daily bars, with dates in the time zone of the
+/// exchange.
 fn daily_bars_from(
     symbol: &str,
     history: Result<Arc<yahoo::YResponse>, yahoo::YahooError>,
@@ -950,8 +1130,10 @@ fn daily_bars_from(
         .collect())
 }
 
-/// Short name of the first search hit, or the last good one when the search
-/// failed. A search without hits is `None`, not a cache fallback.
+/// Returns the name of the first search result.
+///
+/// If the request failed, this is the last known name. A search without results
+/// returns `None`.
 fn name_from(
     symbol: &str,
     fetched: Result<yahoo::YSearchResult, yahoo::YahooError>,
@@ -968,11 +1150,10 @@ fn name_from(
     name.ok()
 }
 
-/// Apply a quote lookup to `position` without dropping it.
+/// Updates the price and the status of a position after a quote request.
 ///
-/// `Some(close)` with `close > 0` marks the position [`PriceStatus::Live`].
-/// `None` (lookup failed, or the quote had no usable close) sets `last_spot`
-/// to 0 and [`PriceStatus::Unavailable`]. Every other field is left unchanged.
+/// `close` is `None` if the request failed. The position is then
+/// [`PriceStatus::Unavailable`], like after a price that is not positive.
 pub(crate) fn apply_quote_result(position: &mut PortfolioPosition, close: Option<f64>) {
     match close {
         Some(close) if close > 0.0 => {
@@ -986,12 +1167,17 @@ pub(crate) fn apply_quote_result(position: &mut PortfolioPosition, close: Option
     }
 }
 
-/// Refresh `position` with the latest quote and return the updated position.
+/// Loads the latest price, the purchase estimates and the name of a position.
 ///
-/// A failed quote lookup, a quote with no usable close, or a failed name
-/// lookup does not drop the position. Name lookup failure leaves `name` unset
-/// ([`PortfolioPosition::display_name`] falls back to the ticker). The `Err`
-/// variant is retained for unexpected failures; quote and name failures return `Ok`.
+/// This changes `position` and returns a copy of it. The quote provider is the
+/// one from [`AnyProvider::configured`](crate::AnyProvider::configured).
+///
+/// A failed request is not an error. See [`PortfolioPosition::price_status`]
+/// for the result.
+///
+/// # Errors
+///
+/// This function currently always returns `Ok`.
 pub async fn handle_position(
     position: &mut PortfolioPosition,
 ) -> Result<PortfolioPosition, yahoo::YahooError> {
@@ -1004,7 +1190,7 @@ pub async fn handle_position(
 /// can be this many times the number of positions.
 const MAX_CONCURRENT_PURCHASE_LOOKUPS: usize = 4;
 
-/// Estimate the price of a purchase that has a date but no recorded price.
+/// Estimates the price of a purchase that has a date but no recorded price.
 ///
 /// The estimate is the closing price of that day. Without a usable date or
 /// quote, the purchase stays unchanged.
@@ -1023,7 +1209,11 @@ async fn fill_estimated_price<P: QuoteProvider>(
     }
 }
 
-/// [`handle_position`] with an explicit [`QuoteProvider`]. Never drops the position.
+/// Loads the latest price, the purchase estimates and the name of a position
+/// from `provider`.
+///
+/// This works like [`handle_position`]. A position without a ticker stays
+/// unchanged.
 pub async fn handle_position_with<P: QuoteProvider>(
     provider: &P,
     position: &mut PortfolioPosition,
@@ -1046,8 +1236,8 @@ pub async fn handle_position_with<P: QuoteProvider>(
         apply_quote_result(position, close);
 
         // Purchase prices are needed even without a current price: the cost
-        // basis sizes an excluded position (Finance N1/N3). Sells get one too,
-        // so their proceeds are known to performance (Finance retest N1).
+        // basis sizes an excluded position. Sells get one too,
+        // so their proceeds are known to performance.
         for chunk in position
             .purchases
             .chunks_mut(MAX_CONCURRENT_PURCHASE_LOOKUPS)
@@ -1076,7 +1266,8 @@ pub async fn handle_position_with<P: QuoteProvider>(
     position.clone()
 }
 
-/// Default stale threshold: covers a weekend plus a holiday.
+/// The default number of days after which a price is stale. It covers a weekend
+/// and a holiday.
 pub const DEFAULT_STALE_AFTER_DAYS: i64 = 3;
 
 fn older_than(ts: Option<&str>, now: chrono::DateTime<chrono::Utc>, days: i64) -> bool {
@@ -1084,13 +1275,16 @@ fn older_than(ts: Option<&str>, now: chrono::DateTime<chrono::Utc>, days: i64) -
         .is_some_and(|t| now - t.with_timezone(&chrono::Utc) > chrono::Duration::days(days))
 }
 
-/// Set each position's stale flag: a native price whose as-of (or a cached FX
-/// rate whose as-of) is more than `days` old. Unknown as-of is not stale.
+/// Marks each position whose price or cached exchange rate is more than `days`
+/// old.
+///
+/// A price without a date is not stale. Use [`PortfolioPosition::is_stale`] to
+/// read the result.
 pub fn mark_stale(portfolio: &mut crate::portfolio::Portfolio, days: i64) {
     mark_stale_at(portfolio, days, Utc::now());
 }
 
-/// [`mark_stale`] against an explicit clock.
+/// Marks stale positions as seen at `now`. See [`mark_stale`].
 pub fn mark_stale_at(portfolio: &mut crate::portfolio::Portfolio, days: i64, now: DateTime<Utc>) {
     for p in &mut portfolio.positions {
         p.runtime.stale = p.has_native_price()
@@ -1461,7 +1655,7 @@ mod tests {
         let mut position =
             PortfolioPosition::for_test(Some("FAKE"), "Stocks", 3.0, 50.0, PriceStatus::Live);
         position.purchases = vec![buy(2.0, Some(10.0)), buy(1.0, None)];
-        // Value counts all 3 units; a partial cost basis would overstate PnL.
+        // Value counts all 3 units. A partial cost basis would overstate PnL.
         assert_eq!(position.balance(), 150.0);
         assert!(!position.has_complete_cost_basis());
         assert_eq!(position.total_invested(), None);
@@ -1563,7 +1757,7 @@ mod tests {
         .expect("null bar elements deserialize")
     }
 
-    /// Thu, Fri and Mon bars at 07:00 UTC; the meta trade is Mon 17:55 UTC.
+    /// Thu, Fri and Mon bars at 07:00 UTC. The meta trade is Mon 17:55 UTC.
     fn thin_venue_days() -> [i64; 3] {
         [
             utc_unix(2026, 10, 22, 7),
@@ -1640,7 +1834,7 @@ mod tests {
         assert!(quote_from_response("FAKE.SG", &response).is_err());
     }
 
-    /// Mon 2026-10-20 .. Mon 2026-10-26 at 07:00 UTC; today's close is `today`.
+    /// Mon 2026-10-20 .. Mon 2026-10-26 at 07:00 UTC. Today's close is `today`.
     fn five_days(today: Option<f64>) -> yahoo::YResponse {
         let days = [20, 21, 22, 23, 26].map(|d| utc_unix(2026, 10, d, 7));
         let closes = [Some(100.0), Some(102.0), Some(102.0), Some(100.0), today];
@@ -1852,7 +2046,7 @@ mod tests {
         assert_eq!(dates, ["2026-10-22", "2026-10-23", "2026-10-26"]);
         assert_eq!(bars[2].close, 12.0);
 
-        // Same range: the cached history; another range: no fallback.
+        // Same range: the cached history. Another range: no fallback.
         let cached = history_from("FAKE.HIST", from, to, to, Err(down("x")));
         assert_eq!(daily_bars_from("FAKE.HIST", cached).unwrap(), bars);
         let other = history_from(
@@ -1971,7 +2165,7 @@ mod tests {
         // Only the unpriced buy with a close on or after its date gets one.
         assert_eq!(estimates, vec![Some(dec(8.0)), None, None, None, None]);
 
-        // A recorded name is kept; no previous close or name in the fixture.
+        // A recorded name is kept. No previous close or name in the fixture.
         let mut bare =
             PortfolioPosition::for_test(Some("FAKEBARE"), "Stocks", 1.0, 0.0, PriceStatus::Live);
         bare.name = Some("Mine".to_string());

@@ -1,3 +1,5 @@
+//! The commands that show a portfolio, and the start of the terminal UI.
+
 use std::sync::Arc;
 
 use clap::ArgMatches;
@@ -12,6 +14,11 @@ use crate::services::quotes::QuoteProvider;
 use crate::tui::Tab;
 use crate::{AppConfig, Portfolio};
 
+/// Prints the table of positions and records the total value.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid.
 pub async fn handle_balances(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let (mut portfolio, _network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
@@ -22,6 +29,11 @@ pub async fn handle_balances(sub_matches: &ArgMatches, cfg: &AppConfig) -> Resul
     Ok(())
 }
 
+/// Prints the share of each asset class.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid.
 pub async fn handle_allocation(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let (mut portfolio, _network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
@@ -30,6 +42,11 @@ pub async fn handle_allocation(sub_matches: &ArgMatches, cfg: &AppConfig) -> Res
     Ok(())
 }
 
+/// Prints the returns for several periods.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid.
 pub async fn handle_performance(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let (mut portfolio, _network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
@@ -37,6 +54,11 @@ pub async fn handle_performance(sub_matches: &ArgMatches, cfg: &AppConfig) -> Re
     Ok(())
 }
 
+/// Prints a summary for AI agents.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid.
 pub async fn handle_context(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let (mut portfolio, network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
@@ -53,6 +75,11 @@ pub async fn handle_context(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result
     Ok(())
 }
 
+/// Prints the positions sorted by value. The file does not change.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid.
 pub async fn handle_sort(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let (mut portfolio, _network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
@@ -61,20 +88,30 @@ pub async fn handle_sort(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()
     Ok(())
 }
 
-/// Everything the interactive TUI starts with.
+/// Everything the terminal UI needs to start.
 #[derive(Debug)]
 pub struct TuiLaunch {
+    /// The portfolio with its latest prices.
     pub portfolio: Portfolio,
+    /// The base currency.
     pub currency: String,
+    /// The text of the portfolio file.
     pub positions_str: String,
+    /// The path of the portfolio file.
     pub filename: String,
+    /// The first tab to show.
     pub tab: Option<Tab>,
 }
 
-/// Resolve, load and value the portfolio for the TUI (default when no
-/// subcommand is given), with quotes and FX from `provider` in
-/// `base_currency`. Launching the terminal itself lives in
-/// [`crate::commands::tui_io`].
+/// Loads the portfolio for the terminal UI.
+///
+/// Prices and exchange rates come from `provider`, and values are in
+/// `base_currency`. This does not touch the terminal. See
+/// [`crate::commands::tui_io`] for that.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid.
 pub async fn prepare_tui<P: QuoteProvider>(
     matches: &ArgMatches,
     cfg: &AppConfig,

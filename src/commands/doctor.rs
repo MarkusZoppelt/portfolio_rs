@@ -1,8 +1,15 @@
+//! The `doctor` command.
+
 use crate::commands::defaulted_arg;
 use crate::doctor::{check_workspace, HealthStatus};
 use clap::ArgMatches;
 use eyre::Result;
 
+/// Checks a workspace and prints the result.
+///
+/// # Errors
+///
+/// This function currently always returns `Ok`.
 pub fn handle_doctor(sub_matches: &ArgMatches) -> Result<()> {
     let dir = defaulted_arg(sub_matches, "DIR");
 

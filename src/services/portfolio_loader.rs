@@ -1,3 +1,9 @@
+//! Reads portfolio files and loads the prices of their positions.
+//!
+//! Most programs only need [`load_portfolio_file`] and
+//! [`create_live_portfolio`]. The other functions let the caller choose the
+//! base currency or the quote source.
+
 use crate::money::{dec, div};
 use eyre::{bail, Result, WrapErr};
 use std::fs::read_to_string;
@@ -14,14 +20,20 @@ use crate::position::{
 use crate::services::quotes::{AnyProvider, QuoteProvider};
 use crate::tui::NetworkStatus;
 
-/// Read a plaintext file or decrypt a `.gpg` file.
+/// Reads a text file, and decrypts it first if its name ends in `.gpg`.
 ///
-/// Decrypted content is only ever held in memory; it is never written to disk.
+/// Decryption uses the `gpg` program. The decrypted text is kept in memory and
+/// never written to disk.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read or `gpg` fails.
 pub fn open_encrypted_file(filename: &str) -> Result<String> {
     open_with_gpg(filename, std::ffi::OsStr::new("gpg"))
 }
 
-/// [`open_encrypted_file`] decrypting with the `gpg` program at `gpg`.
+/// Reads a file with the `gpg` program at the path `gpg`. See
+/// [`open_encrypted_file`].
 fn open_with_gpg(filename: &str, gpg: &std::ffi::OsStr) -> Result<String> {
     if filename.ends_with(".gpg") {
         let output = std::process::Command::new(gpg)
@@ -46,7 +58,14 @@ fn open_with_gpg(filename: &str, gpg: &std::ffi::OsStr) -> Result<String> {
     }
 }
 
-/// Load portfolio JSON from a file path, supporting `.gpg` encryption.
+/// Reads the text of a portfolio file, which may be encrypted.
+///
+/// This does not check the content. Use [`check_positions`] for that.
+///
+/// # Errors
+///
+/// Returns an error if `filename` is empty, the file cannot be read or it
+/// cannot be decrypted.
 pub fn load_portfolio_file(filename: &str) -> Result<String> {
     if filename.is_empty() {
         bail!("No portfolio file specified.");
@@ -54,17 +73,19 @@ pub fn load_portfolio_file(filename: &str) -> Result<String> {
     open_encrypted_file(filename)
 }
 
-/// A positions file that does not parse as a list of positions.
+/// The error for a portfolio file that is not a valid list of positions.
 ///
-/// Displays as `Error parsing positions in <file>: <reason> at line L column C`.
-/// Line and column refer to the text as written. `reason` never contains the
-/// offending value (it may be an amount): serde's ``invalid type: floating
-/// point `1234.5`, expected a string`` becomes `invalid type, expected a string`.
+/// The message never contains a value from the file, because that could be an
+/// amount of money.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionsParseError {
+    /// The name of the file.
     pub file: String,
+    /// What is wrong, for example ``missing field `Amount` ``.
     pub reason: String,
+    /// The line of the problem, starting at 1.
     pub line: usize,
+    /// The column of the problem.
     pub column: usize,
 }
 
@@ -80,7 +101,24 @@ impl std::fmt::Display for PositionsParseError {
 
 impl std::error::Error for PositionsParseError {}
 
-/// Check that `text` parses as a list of positions; `file` names it in the error.
+/// Checks that `text` is a valid list of positions.
+///
+/// `file` is only used in the error.
+///
+/// # Errors
+///
+/// Returns a [`PositionsParseError`] that describes the first problem.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::check_positions;
+///
+/// assert!(check_positions("positions.json", "[]").is_ok());
+///
+/// let error = check_positions("positions.json", "[{]").unwrap_err();
+/// assert_eq!((error.line, error.column), (1, 3));
+/// ```
 pub fn check_positions(file: &str, text: &str) -> Result<(), PositionsParseError> {
     let Err(e) = serde_json::from_str::<Vec<PortfolioPosition>>(text) else {
         return Ok(());
@@ -90,7 +128,7 @@ pub fn check_positions(file: &str, text: &str) -> Result<(), PositionsParseError
     let message = full
         .strip_suffix(&format!(" at line {} column {}", e.line(), e.column()))
         .unwrap_or(&full);
-    // These carry the value from the file; keep the kind and what was expected.
+    // These carry the value from the file. Keep the kind and what was expected.
     let kind = ["invalid type", "invalid value", "unknown variant"]
         .into_iter()
         .find(|kind| message.starts_with(kind));
@@ -109,18 +147,23 @@ pub fn check_positions(file: &str, text: &str) -> Result<(), PositionsParseError
     })
 }
 
-/// Returns a portfolio with the latest quotes from JSON data.
+/// Creates a portfolio with the latest prices from the JSON in `positions_str`.
 ///
-/// Values are converted to the configured base currency (read-only; see
-/// [`configured_base_currency`]).
+/// The base currency comes from the config file, and the quote source from
+/// [`QUOTES_ENV`](crate::services::quotes::QUOTES_ENV). The returned
+/// [`NetworkStatus`] tells how many prices could be loaded.
+///
+/// A position without a price stays in the portfolio, but it is not part of any
+/// total. If the JSON is not valid, the portfolio is empty. Use
+/// [`check_positions`] first to tell this apart from an empty file.
 pub async fn create_live_portfolio(positions_str: String) -> (Portfolio, NetworkStatus) {
     create_live_portfolio_with_logging(positions_str, false).await
 }
 
-/// Returns a portfolio with the latest quotes, with optional per-position error logging.
+/// Creates a portfolio like [`create_live_portfolio`].
 ///
-/// Values are converted to the configured base currency (read-only; see
-/// [`configured_base_currency`]).
+/// If `log_errors` is `true`, problems are printed to the standard error
+/// output.
 pub async fn create_live_portfolio_with_logging(
     positions_str: String,
     log_errors: bool,
@@ -129,14 +172,11 @@ pub async fn create_live_portfolio_with_logging(
     create_live_portfolio_in(positions_str, &base_currency, log_errors).await
 }
 
-/// Returns a portfolio with the latest quotes, with values converted to
+/// Creates a portfolio like [`create_live_portfolio`], with values in
 /// `base_currency`.
 ///
-/// Positions quoted in another currency are converted with one FX quote per
-/// currency (e.g. `EURUSD=X`; only the ticker symbol is sent) from the
-/// provider chosen by `PORTFOLIO_RS_QUOTES` (Yahoo by default). If that FX
-/// quote fails, those positions become [`PriceStatus::FxUnavailable`]: kept,
-/// flagged, and excluded from totals. Currencies are never mixed silently.
+/// If `log_errors` is `true`, problems are printed to the standard error
+/// output.
 pub async fn create_live_portfolio_in(
     positions_str: String,
     base_currency: &str,
@@ -151,9 +191,10 @@ pub async fn create_live_portfolio_in(
     .await
 }
 
-/// The positions in `positions_str`, or `None` when they do not parse (the
-/// error is printed when `log_errors`). Not generic, so it is compiled once
-/// rather than per quote provider.
+/// Parses a list of positions. Returns `None` if that fails.
+///
+/// This is a separate function because it does not depend on the type of the
+/// quote source. The compiler then creates it only once.
 fn parse_positions(positions_str: &str, log_errors: bool) -> Option<Vec<PortfolioPosition>> {
     match positions_from_str(positions_str) {
         Ok(positions) => Some(positions),
@@ -166,7 +207,11 @@ fn parse_positions(positions_str: &str, log_errors: bool) -> Option<Vec<Portfoli
     }
 }
 
-/// [`create_live_portfolio_in`] with an explicit [`QuoteProvider`] for quotes and FX.
+/// Creates a portfolio like [`create_live_portfolio`], with prices and exchange
+/// rates from `provider` and values in `base_currency`.
+///
+/// If `log_errors` is `true`, problems are printed to the standard error
+/// output.
 pub async fn create_live_portfolio_with<P: QuoteProvider>(
     provider: Arc<P>,
     positions_str: String,
@@ -265,8 +310,8 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
 
     // Size what is excluded from totals: last cached price (any age), else
     // cost basis, converted with the current or last cached FX rate. FX
-    // pairs only an excluded position needs are fetched here (Finance N4:
-    // no historic FX for the cost basis, so the current rate it is).
+    // pairs only an excluded position needs are fetched here.
+    // There is no historic FX for the cost basis, so the current rate is used.
     let needed: HashSet<String> = portfolio
         .positions
         .iter()
@@ -322,7 +367,7 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
         let from_last = last
             .and_then(|(price, ccy)| Some(price.saturating_mul(qty).saturating_mul(fx_for(&ccy)?)));
         // A cached last price (never served as current: past max-age or the
-        // fallback is disabled) is an assumption; remember its as-of.
+        // fallback is disabled) is an assumption. Remember its as-of.
         let assumed = (!position.has_native_price()).then(|| {
             provider
                 .last_known_as_of(&ticker)
@@ -382,10 +427,11 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
     (portfolio, network_status)
 }
 
-/// Set `fx_rate` (or [`PriceStatus::FxUnavailable`]) from pre-fetched FX prices.
+/// Sets the exchange rate of a position from rates that were already loaded.
 ///
-/// `fx_prices` maps Yahoo FX symbols to their latest price (QUOTE per 1 BASE),
-/// `None` when the lookup failed. Pure, so it is testable offline.
+/// `fx_prices` maps a symbol from [`fx_symbol`] to its price, or to `None` if
+/// the request failed. A position without a rate gets the status
+/// [`PriceStatus::FxUnavailable`].
 pub(crate) fn apply_fx(
     position: &mut PortfolioPosition,
     base_currency: &str,
@@ -407,7 +453,7 @@ pub(crate) fn apply_fx(
     }
     match fx_prices.get(&symbol).copied().flatten() {
         Some(price) if price > 0.0 && price.is_finite() => {
-            // Exact Decimal rate; None only on overflow.
+            // Exact Decimal rate. None only on overflow.
             position.fx_rate = div(dec(scale), dec(price));
             if position.fx_rate.is_none() {
                 position.price_status = PriceStatus::FxUnavailable;
@@ -701,7 +747,7 @@ mod tests {
             (crate::money::to_f64(us.purchases()[0].effective_price().unwrap()) - 80.0).abs()
                 < 1e-9
         );
-        // Name lookup missed; the position is kept and the ticker is the fallback.
+        // Name lookup missed. The position is kept and the ticker is the fallback.
         assert_eq!(us.name(), None);
         assert_eq!(us.display_name(), "FAKEUS");
 
@@ -716,7 +762,7 @@ mod tests {
         assert_eq!(missing.balance(), 0.0);
         assert_eq!(missing.display_name(), "Missing Co");
 
-        // 160 + 200 + 50 cash; MISSING excluded.
+        // 160 + 200 + 50 cash. MISSING excluded.
         assert!((portfolio.total_value() - 410.0).abs() < 1e-9);
     }
 
@@ -744,7 +790,7 @@ mod tests {
             by_ticker(&portfolio, "MISSING").price_status(),
             PriceStatus::Unavailable
         );
-        // FAKEEU 200 + cash 50; FAKEUS excluded, not mixed in.
+        // FAKEEU 200 + cash 50. FAKEUS excluded, not mixed in.
         assert!((portfolio.total_value() - 250.0).abs() < 1e-9);
     }
 
@@ -1027,7 +1073,7 @@ mod tests {
         assert_eq!(jpy.excluded_estimate(), None);
         assert!(!jpy.runtime.estimate_current_fx);
 
-        // Cached last price; its FX pair is fetched only for this estimate.
+        // Cached last price. Its FX pair is fetched only for this estimate.
         let gbp = by_ticker(&portfolio, "GONELAST");
         assert_eq!(gbp.price_status(), PriceStatus::Unavailable);
         assert_eq!(
@@ -1059,7 +1105,7 @@ mod tests {
         );
         assert_eq!(estimate("GONEZERO"), None);
 
-        // 100 cash + 10 LIVEEUR + 16 LIVEUSD; the rest is excluded.
+        // 100 cash + 10 LIVEEUR + 16 LIVEUSD. The rest is excluded.
         assert_eq!(portfolio.total_value(), 126.0);
     }
 

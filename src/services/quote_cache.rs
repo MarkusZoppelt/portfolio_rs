@@ -1,19 +1,21 @@
-//! Last-known-price cache: a small JSON file next to the data file.
+//! A cache of last known prices.
 //!
-//! File: `.<datafile>.quotes-cache.json` in the data file's directory, written
-//! atomically with mode 0600. It holds only market data (symbol, price,
-//! previous close, currency, timestamps), never holdings or quantities:
+//! The cache is a small JSON file next to the portfolio file. It is used when a
+//! price cannot be loaded, for example without a network connection. It
+//! contains symbols, prices, currencies and times. It never contains names or
+//! quantities, but the dates of past prices show when something was bought.
 //!
 //! ```json
 //! {"version": 1,
 //!  "quotes": {"SPY": {"price": 500.0, "previousClose": 495.0, "currency": "USD",
 //!                     "asOf": "2026-01-02T21:00:00Z", "fetchedAt": "2026-01-02T22:00:00Z"}},
-//!  "fx": {"EURUSD=X": {"price": 1.1, "currency": "USD", "asOf": "…", "fetchedAt": "…"}}}
+//!  "fx": {"EURUSD=X": {"price": 1.1, "currency": "USD", "fetchedAt": "2026-01-02T22:00:00Z"}},
+//!  "closes": {"SPY|on|2025-03-03": 480.0}}
 //! ```
 //!
-//! A successful fetch updates the entry; a failed one falls back to it
-//! ([`PriceSource::Cache`]) when it is not older than the max age, measured
-//! from `asOf` (or `fetchedAt` when the provider reported no timestamp).
+//! A price from the cache is only used as the current price if it is not too
+//! old. The age is measured from `asOf`, or from `fetchedAt` if there is no
+//! `asOf`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,26 +27,32 @@ use serde::{Deserialize, Serialize};
 
 use super::quotes::{AnyProvider, PriceSource, Quote, QuoteError, QuoteProvider};
 
-/// Default max age of a cached price before it no longer counts.
+/// The default number of days for which a cached price can replace a current
+/// one.
 pub const DEFAULT_MAX_AGE_DAYS: i64 = 7;
 const VERSION: u32 = 1;
 
-/// One cached symbol.
+/// The last known price of one symbol.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheEntry {
+    /// The price.
     pub price: f64,
+    /// The closing price of the previous trading day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_close: Option<f64>,
+    /// The currency of the price.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub currency: Option<String>,
+    /// The time of the price as an RFC 3339 string, if the source reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of: Option<String>,
+    /// The time of the request as an RFC 3339 string.
     pub fetched_at: String,
 }
 
 impl CacheEntry {
-    /// `asOf`, else `fetchedAt`.
+    /// Returns the time that decides how old the price is.
     fn timestamp(&self) -> Option<DateTime<Utc>> {
         self.as_of
             .as_deref()
@@ -54,28 +62,35 @@ impl CacheEntry {
     }
 }
 
-/// On-disk format.
+/// The content of a cache file.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheFile {
+    /// The version of the file format.
     #[serde(default)]
     pub version: u32,
+    /// Prices by ticker.
     #[serde(default)]
     pub quotes: BTreeMap<String, CacheEntry>,
+    /// Exchange rates by symbol, such as `EURUSD=X`.
     #[serde(default)]
     pub fx: BTreeMap<String, CacheEntry>,
-    /// Historic closes used to fill purchase prices, keyed
-    /// `SYMBOL|on|after|before|YYYY-MM-DD`; they never expire.
+    /// Past closing prices for purchases without a recorded price.
+    ///
+    /// The key is `SYMBOL|on|YYYY-MM-DD` for a purchase date and
+    /// `SYMBOL|before|YYYY-MM-DD` for the start of a period. These prices never
+    /// expire.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub closes: BTreeMap<String, f64>,
 }
 
-/// Largest accepted clock skew for a cached `asOf` in the future.
+/// How far in the future the time of a price may be, in case a clock is wrong.
 const MAX_FUTURE_SKEW: Duration = Duration::days(1);
 
-/// Whether a cached entry can be served at all (any age): a positive finite
-/// price, a parseable timestamp at most [`MAX_FUTURE_SKEW`] ahead, and a
-/// currency for quotes (an FX pair implies its currencies).
+/// Returns `true` if an entry can be used, no matter how old it is.
+///
+/// It needs a positive price, a valid time and, except for exchange rates, a
+/// currency.
 fn usable(symbol: &str, e: &CacheEntry) -> bool {
     e.price > 0.0
         && e.price.is_finite()
@@ -92,7 +107,19 @@ fn is_fx(symbol: &str) -> bool {
     symbol.ends_with("=X")
 }
 
-/// Cache path for a data file: `<dir>/.<name>.quotes-cache.json`.
+/// Returns the path of the cache that belongs to a portfolio file.
+///
+/// Returns `None` if `data_file` has no file name.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::services::quote_cache::cache_path_for;
+/// use std::path::Path;
+///
+/// let path = cache_path_for(Path::new("finance/positions.json")).unwrap();
+/// assert_eq!(path, Path::new("finance/.positions.json.quotes-cache.json"));
+/// ```
 pub fn cache_path_for(data_file: &Path) -> Option<PathBuf> {
     let name = data_file.file_name()?.to_string_lossy();
     Some(data_file.with_file_name(format!(".{name}.quotes-cache.json")))
@@ -106,12 +133,16 @@ struct Inner {
     served: HashSet<String>,
 }
 
-/// A provider behind the last-known-price cache.
+/// A quote source that uses the last known price if a request fails.
+///
+/// Changes are kept in memory until [`CachedProvider::flush`] is called.
 pub struct CachedProvider {
+    /// The source behind the cache.
     inner: AnyProvider,
+    /// The path of the cache file. `None` keeps the cache in memory only.
     path: Option<PathBuf>,
     max_age: Duration,
-    /// Whether successful fetches update the file (false with `--offline`).
+    /// Whether the file may be changed.
     write: bool,
     state: Mutex<Inner>,
 }
@@ -128,8 +159,14 @@ impl std::fmt::Debug for CachedProvider {
 }
 
 impl CachedProvider {
-    /// Wrap `inner`, reading `path` if it exists. An unreadable or invalid
-    /// cache is ignored (with a warning) and replaced on the next write.
+    /// Adds a cache to the source `inner`.
+    ///
+    /// `path` is the cache file. Without one, the cache is only kept in memory.
+    /// Prices older than `max_age_days` do not count as current. If `write` is
+    /// `false`, the file is never changed.
+    ///
+    /// A file that cannot be read is ignored. If it exists but does not parse,
+    /// a warning is printed.
     pub fn new(inner: AnyProvider, path: Option<PathBuf>, max_age_days: i64, write: bool) -> Self {
         let file = path
             .as_deref()
@@ -164,10 +201,12 @@ impl CachedProvider {
         }
     }
 
+    /// Returns the source behind the cache.
     pub fn inner(&self) -> &AnyProvider {
         &self.inner
     }
 
+    /// Returns the path of the cache file, if there is one.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -176,7 +215,8 @@ impl CachedProvider {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Last known quote for `symbol` at any age (valid entries only).
+    /// Returns the last known price of `symbol` and its currency, no matter how
+    /// old it is.
     pub fn last_known_entry(&self, symbol: &str) -> Option<(f64, Option<String>)> {
         let st = self.lock();
         let map = if is_fx(symbol) {
@@ -189,7 +229,7 @@ impl CachedProvider {
             .map(|e| (e.price, e.currency.clone()))
     }
 
-    /// As-of (else fetched-at) of the entry [`Self::last_known_entry`] returns.
+    /// Returns the time of the price from [`CachedProvider::last_known_entry`].
     pub fn last_known_as_of(&self, symbol: &str) -> Option<String> {
         let st = self.lock();
         let map = if is_fx(symbol) {
@@ -258,8 +298,13 @@ impl CachedProvider {
         st.dirty = true;
     }
 
-    /// Write the file if anything changed. No-op without a path or with
-    /// writes disabled.
+    /// Saves the cache file if anything changed.
+    ///
+    /// This does nothing if there is no path or the cache may not be written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be written.
     pub fn flush(&self) -> Result<()> {
         let (Some(path), true) = (&self.path, self.write) else {
             return Ok(());
@@ -276,7 +321,7 @@ impl CachedProvider {
         super::atomic_write::write_atomic_private(path, &json)
     }
 
-    /// Snapshot of the cache contents (tests, diagnostics).
+    /// Returns a copy of the current content.
     pub fn snapshot(&self) -> CacheFile {
         self.lock().file.clone()
     }
@@ -450,7 +495,7 @@ mod tests {
         std::fs::write(path, json).unwrap();
     }
 
-    /// Finance retest B5/B6/L3: future timestamps beyond a day, entries
+    /// Future timestamps beyond a day, entries
     /// without a currency and unknown versions are not served.
     #[tokio::test]
     async fn test_invalid_entries_and_versions_are_ignored() {
@@ -490,7 +535,7 @@ mod tests {
         assert!(c.last_known_entry("OK").is_none());
     }
 
-    /// B7 / A5: historic closes are cached for offline cost basis; the last
+    /// Historic closes are cached for offline cost basis. The last
     /// known price is available beyond the max age.
     #[tokio::test]
     async fn test_closes_cached_and_last_known_ignores_age() {
@@ -601,7 +646,7 @@ mod tests {
         live.flush().unwrap();
         assert_eq!(live.snapshot().closes["FAKE|before|2025-01-06"], 10.0);
 
-        // Offline, the cached close is served; other dates are unavailable.
+        // Offline, the cached close is served. Other dates are unavailable.
         let offline = CachedProvider::new(AnyProvider::Offline, Some(path), 7, false);
         assert!(!offline.is_fixture());
         assert_eq!(offline.name("FAKE").await, None);

@@ -1,3 +1,8 @@
+//! Creates the files of a new workspace.
+//!
+//! A workspace is a directory with a positions file, an investment policy and
+//! folders for a diary, decisions, theses and reports.
+
 use eyre::{Result, WrapErr};
 use std::fs;
 use std::path::Path;
@@ -27,6 +32,14 @@ snapshots.jsonl
 .snapshots.jsonl.tmp-*
 ";
 
+/// Creates a workspace in the directory `dir` and prints what was done.
+///
+/// Existing files are never replaced. If `dry_run` is `true`, the function only
+/// prints what it would create.
+///
+/// # Errors
+///
+/// Returns an error if a directory or file cannot be created.
 pub fn init_workspace(dir: &str, dry_run: bool) -> Result<()> {
     let base = Path::new(dir);
 
@@ -103,6 +116,14 @@ pub fn init_workspace(dir: &str, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// Creates only the instructions for AI agents, `AGENTS.md` and `CLAUDE.md`.
+///
+/// Existing files are never replaced. If `dry_run` is `true`, the function only
+/// prints what it would create.
+///
+/// # Errors
+///
+/// Returns an error if `dir` does not exist or a file cannot be written.
 pub fn init_agent_files(dir: &str, dry_run: bool) -> Result<()> {
     let base = Path::new(dir);
 

@@ -1,4 +1,4 @@
-//! Series for the portfolio growth chart.
+//! The points of the chart on the first tab.
 
 use chrono::{DateTime, Utc};
 use futures::future::join_all;
@@ -9,8 +9,10 @@ use crate::portfolio::Portfolio;
 use crate::position::{parse_purchase_date, PriceStatus};
 use crate::services::quotes::AnyProvider;
 
-/// Weekly cumulative invested amount from the first dated, priced purchase
-/// until `now`, ending with the current portfolio value.
+/// Returns the total purchase cost for each week, and the current value at the
+/// end.
+///
+/// This is shown while past prices are not available.
 pub(super) fn cumulative_invested_series(
     portfolio: &Portfolio,
     now: DateTime<Utc>,
@@ -68,7 +70,8 @@ pub(super) fn cumulative_invested_series(
     weekly_data
 }
 
-/// At most ~78 weeks (~18 months) for speed and readability.
+/// The largest number of weeks in the chart. This is about one and a half
+/// years.
 const MAX_CHART_WEEKS: usize = 78;
 
 /// A ticker position in the weekly chart.
@@ -82,8 +85,9 @@ pub(super) struct Holding {
     pub(super) spot: f64,
 }
 
-/// Sample `weeks` prices evenly across `closes` (linear index mapping as an
-/// efficient proxy for weekly closes). `None` when there are no closes.
+/// Picks `weeks` prices from `closes` at even distances.
+///
+/// Returns `None` if there are no prices.
 pub(super) fn sample_weekly(closes: &[f64], weeks: usize) -> Option<Vec<f64>> {
     let last = closes.len().checked_sub(1)?;
     let steps = weeks.saturating_sub(1).max(1) as f64;
@@ -94,10 +98,11 @@ pub(super) fn sample_weekly(closes: &[f64], weeks: usize) -> Option<Vec<f64>> {
     )
 }
 
-/// Weekly portfolio value: `cash` plus the price of each holding times its
-/// amount. `cash` also includes manual holdings, because their past values are
-/// not known. `histories` lines up with `holdings`; a holding without usable
-/// history is valued at its current spot price for every week.
+/// Returns the value of the portfolio for each week.
+///
+/// `cash` is added to every week. It also includes manual positions, because
+/// their past values are not known. `histories` has the same order as
+/// `holdings`. A holding without past prices counts with its current price.
 pub(super) fn weekly_values(
     cash: f64,
     holdings: &[Holding],
@@ -183,7 +188,9 @@ pub(super) async fn compute_weekly_series_batch<L: LiveData>(
     series
 }
 
-/// Chart history comes straight from Yahoo; only the default quote mode may fetch it.
+/// Returns `true` if the chart may load past prices from Yahoo Finance.
+///
+/// This is only the case if Yahoo Finance is also the source of the quotes.
 pub(super) fn fetches_yahoo_history(quotes: &AnyProvider) -> bool {
     matches!(quotes, AnyProvider::Yahoo)
 }

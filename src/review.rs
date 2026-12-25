@@ -1,68 +1,121 @@
+//! Compares a portfolio with an investment policy.
+
 use crate::money::{dec, percent_of, to_f64, Decimal};
 use crate::policy::Policy;
 use crate::portfolio::{asset_class_percent, Portfolio};
 use crate::position::PriceStatus;
 use serde::Serialize;
 
+/// The result of comparing a portfolio with a policy.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Review {
+    /// The total value of the portfolio.
     pub portfolio_value: f64,
+    /// The currency of all amounts.
     pub currency: String,
+    /// The name of the policy.
     pub policy_name: String,
+    /// Everything worth knowing, most serious first. Never empty, because a
+    /// portfolio without problems has one finding that says so.
     pub findings: Vec<Finding>,
+    /// How each asset class compares with its target.
     pub allocations: Vec<AllocationReview>,
+    /// The results of the limit checks.
     pub constraint_checks: Vec<ConstraintCheck>,
+    /// Positions with missing data.
     pub data_quality: Vec<DataQualityIssue>,
+    /// Suggestions for what to do next, as text.
     pub suggested_actions: Vec<String>,
 }
 
+/// One result of a [`Review`].
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Finding {
+    /// How serious the finding is.
     pub severity: Severity,
+    /// The kind of finding, for example `Allocation Drift`.
     pub category: String,
+    /// A description of the finding.
     pub message: String,
+    /// More information, if there is any.
     pub detail: Option<String>,
 }
 
-/// Ordered by severity: `Info < Warning < Critical`.
+/// How serious a finding is, from [`Severity::Info`] to [`Severity::Critical`].
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::review::Severity;
+///
+/// assert!(Severity::Critical > Severity::Warning);
+/// ```
 #[derive(Debug, Clone, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
+    /// Good to know. Nothing needs to be done.
     Info,
+    /// Something should be looked at.
     Warning,
+    /// The portfolio is far away from the policy.
     Critical,
 }
 
+/// How one asset class compares with its target.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocationReview {
+    /// The name of the asset class.
     pub asset_class: String,
+    /// The target share in percent.
     pub target_percent: f64,
+    /// The allowed distance from the target, if the policy sets one. The
+    /// default is 5.
     pub tolerance_percent: Option<f64>,
+    /// The current share in percent.
     pub actual_percent: f64,
+    /// The current share minus the target, in percentage points.
     pub drift_percent: f64,
+    /// Whether the current share is close enough to the target.
     pub within_tolerance: bool,
+    /// The current value of the asset class.
     pub value: f64,
 }
 
+/// The result of checking one limit of the policy.
+///
+/// The cash reserve is always listed. The limits for positions and asset
+/// classes are only listed if they are exceeded.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConstraintCheck {
+    /// The name of the limit.
     pub name: String,
+    /// Whether the portfolio respects the limit.
     pub passed: bool,
+    /// A description with the current and the allowed value.
     pub message: String,
 }
 
+/// A position with missing data.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DataQualityIssue {
+    /// How serious the problem is.
     pub severity: Severity,
+    /// The name of the position.
     pub position: String,
+    /// A description of the problem.
     pub issue: String,
 }
 
 impl Review {
+    /// Compares `portfolio` with `policy`.
+    ///
+    /// `currency` is the base currency of the portfolio. Positions without a
+    /// price are not part of any share. They are listed in
+    /// [`Review::data_quality`].
     pub fn from_portfolio_and_policy(
         portfolio: &Portfolio,
         policy: &Policy,
@@ -190,6 +243,7 @@ impl Review {
         }
     }
 
+    /// Returns the review as a Markdown document.
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
 
@@ -264,6 +318,11 @@ impl Review {
         out
     }
 
+    /// Returns the review as formatted JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the review cannot be converted.
     pub fn to_json(&self) -> eyre::Result<String> {
         serde_json::to_string_pretty(self).map_err(Into::into)
     }
@@ -359,7 +418,7 @@ fn check_data_quality(portfolio: &Portfolio, base_currency: &str) -> Vec<DataQua
             });
         }
 
-        // Missing market price or FX rate (excluded from totals; never guessed)
+        // Missing market price or FX rate (excluded from totals, never guessed)
         if position.price_status() == PriceStatus::FxUnavailable {
             issues.push(DataQualityIssue {
                 severity: Severity::Warning,
@@ -573,7 +632,7 @@ mod tests {
     #[test]
     fn test_critical_drift_sorts_before_warnings() {
         // 100 % stocks against a 60/40 policy (tolerance 10): stocks +40
-        // (> 2x tolerance) is critical, cash -40 too; the cash buffer and the
+        // (> 2x tolerance) is critical, cash -40 too. The cash buffer and the
         // concentration limits are violated (warnings).
         let mut portfolio = Portfolio::new();
         let mut stock =

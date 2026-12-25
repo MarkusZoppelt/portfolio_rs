@@ -1,10 +1,8 @@
-//! Launch the interactive TUI (default when no subcommand is given).
+//! Starts the terminal UI, which is the default command.
 //!
-//! Excluded from coverage (`*_io.rs`) because it cannot run under
-//! `cargo test`: it picks the process-wide quote provider (Yahoo unless
-//! `PORTFOLIO_RS_QUOTES` says otherwise) and hands the terminal to
-//! [`crate::tui::run_tui`] (raw mode, alternate screen, key-event loop).
-//! Everything before that is [`prepare_tui`], which is tested.
+//! This file is excluded from the coverage gate (`*_io.rs`), because it uses
+//! the real quote source and takes over the terminal. The steps before that are
+//! in [`prepare_tui`], which is tested.
 
 use std::sync::Arc;
 
@@ -15,6 +13,12 @@ use crate::commands::portfolio::prepare_tui;
 use crate::config::configured_base_currency;
 use crate::{tui, AnyProvider, AppConfig};
 
+/// Loads the portfolio and runs the terminal UI until the user quits.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid, a name in
+/// `disabled_components` is not known or the terminal cannot be used.
 pub async fn handle_tui(
     matches: &ArgMatches,
     cfg: &AppConfig,

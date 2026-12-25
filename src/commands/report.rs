@@ -1,3 +1,5 @@
+//! The `report` command.
+
 use clap::ArgMatches;
 use eyre::{bail, Result};
 use std::path::Path;
@@ -7,6 +9,12 @@ use crate::document::{today, weekly_report_path, write_dated_document};
 use crate::report::generate_markdown_report;
 use crate::AppConfig;
 
+/// Runs `report weekly`.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid, or if the report
+/// already exists or cannot be written.
 pub async fn handle_report(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     match sub_matches.subcommand() {
         Some(("weekly", weekly_matches)) => {

@@ -1,35 +1,52 @@
+//! Health checks for a workspace.
+
 use crate::policy::Policy;
 use eyre::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// The result of a single [`HealthCheck`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
 pub enum HealthStatus {
+    /// Everything is fine.
     Ok,
+    /// Something is missing or could be improved.
     Warning,
+    /// Something is broken and needs to be fixed.
     Error,
 }
 
+/// One check of a workspace and its result.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HealthCheck {
+    /// What was checked, for example `Policy file`.
     pub name: String,
+    /// The result of the check.
     pub status: HealthStatus,
+    /// An explanation of the result.
     pub message: String,
 }
 
+/// The result of [`check_workspace`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceHealth {
+    /// The directory that was checked.
     pub dir: String,
+    /// All checks, including the successful ones.
     pub checks: Vec<HealthCheck>,
+    /// The number of checks with [`HealthStatus::Error`].
     pub issue_count: usize,
+    /// The number of checks with [`HealthStatus::Warning`].
     pub warning_count: usize,
 }
 
-/// `.gitignore` patterns that must cover backups, temp files, the database
-/// and the performance snapshots (history dir, files and their temp files).
+/// Patterns that the `.gitignore` file of a workspace should contain.
+///
+/// They cover the backup and temporary files, the quote cache, the database and
+/// the snapshots. All of these reveal private data.
 pub const PRIVATE_ARTIFACT_PATTERNS: [&str; 7] = [
     "positions.json.bak",
     ".positions.json.tmp-*",
@@ -40,7 +57,7 @@ pub const PRIVATE_ARTIFACT_PATTERNS: [&str; 7] = [
     ".snapshots.jsonl.tmp-*",
 ];
 
-/// Warn when private artifacts are not ignored, or are already tracked by git.
+/// Checks that git ignores all private files and does not track any of them.
 fn private_artifacts_check(dir: &Path) -> (HealthStatus, String) {
     let ignore = std::fs::read_to_string(dir.join(".gitignore")).unwrap_or_default();
     let lines: Vec<&str> = ignore.lines().map(str::trim).collect();
@@ -74,7 +91,8 @@ fn private_artifacts_check(dir: &Path) -> (HealthStatus, String) {
     }
 }
 
-/// Files under `dir` that git tracks and should not. Empty if git is unavailable.
+/// Returns the private files in `dir` that git tracks. The list is empty if git
+/// is not available.
 fn tracked_private_artifacts(dir: &Path) -> Vec<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -102,7 +120,15 @@ fn tracked_private_artifacts(dir: &Path) -> Vec<String> {
     }
 }
 
-/// Check a workspace directory for common health issues.
+/// Checks a workspace directory for common problems.
+///
+/// This looks at the policy, the expected files and folders, and whether
+/// private data could end up in git. Problems are part of the result. Nothing
+/// is changed.
+///
+/// # Errors
+///
+/// This function currently always returns `Ok`.
 pub fn check_workspace(dir: &str) -> Result<WorkspaceHealth> {
     let mut checks = Vec::new();
     let mut issue_count = 0;
@@ -314,7 +340,7 @@ mod tests {
         assert!(message.contains("snapshots.jsonl"), "{message}");
     }
 
-    /// Finance B6: the workspace template satisfies the check.
+    /// The workspace template satisfies the check.
     #[test]
     fn test_workspace_template_ignores_snapshots() {
         let tmp = tempfile::TempDir::new().unwrap();

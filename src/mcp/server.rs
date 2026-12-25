@@ -1,4 +1,4 @@
-//! rmcp server handler: tool router and resources.
+//! The tools and resources of the MCP server.
 
 use super::dto::*;
 use super::performance as perf;
@@ -16,9 +16,15 @@ use rmcp::{
 use serde_json::json;
 use std::sync::Arc;
 
+/// The largest number of transactions in one response.
 const MAX_LIMIT: u32 = 500;
+/// The default number of transactions in one response.
 const DEFAULT_LIMIT: u32 = 100;
 
+/// The MCP server for one portfolio.
+///
+/// Use [`serve_stdio`](crate::mcp::serve_stdio) to run it on the standard input
+/// and output, or pass it to `rmcp` with another transport.
 #[derive(Clone)]
 pub struct PortfolioServer {
     served: Arc<ServedPortfolio>,
@@ -40,12 +46,11 @@ fn parse_day(field: &str, value: &Option<String>) -> Result<Option<String>, Tool
     }
 }
 
-/// Inclusive `[from, to]` for a performance period.
+/// Returns the first and the last day of a period.
 ///
-/// Non-custom periods always have `from <= to`. `since_inception` starts the
-/// day after the first snapshot, clamped with `min(first + 1, today)` so a
-/// first snapshot of today (or later) does not invert the window. Custom
-/// errors when a bound is missing, `from > to`, or `to` is in the future.
+/// `since_inception` starts on the day after the first snapshot, but never
+/// later than today. A custom period needs both dates in the right order, and
+/// must not end in the future.
 fn period_window(
     period: Period,
     today: NaiveDate,
@@ -83,7 +88,8 @@ fn period_window(
     }
 }
 
-/// One `performance_approximate` note per `detail.reason`.
+/// Adds a `performance_approximate` finding, unless there already is one with
+/// the same reason.
 fn push_approximate(warnings: &mut Vec<Finding>, finding: Finding) {
     let reason = finding
         .detail
@@ -105,7 +111,7 @@ fn push_approximate(warnings: &mut Vec<Finding>, finding: Finding) {
     warnings.push(finding);
 }
 
-/// The file name of `path`, or `path` itself when it has none (`/`, `..`).
+/// Returns the file name of `path`, or `path` itself if it has none.
 fn file_label(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(
         || path.to_string(),
@@ -113,10 +119,10 @@ fn file_label(path: &str) -> String {
     )
 }
 
-/// Values each manual-position transaction that has no price at the
-/// holding's Amount/Quantity, so position_effects can estimate it, and
-/// returns the ids of those dated in `(start, end]`. A holding with nothing
-/// left keeps them unpriced. Market and cash transactions are left alone.
+/// Gives transactions of manual positions a price if none was recorded.
+///
+/// The price is the current value per unit. Returns the ids of the changed
+/// transactions that are dated after `start`, up to and including `end`.
 fn price_manual_transactions(
     txs: &mut [Transaction],
     portfolio: &Portfolio,
@@ -128,7 +134,7 @@ fn price_manual_transactions(
         if tx.amount.is_some() || tx.amount_base.is_some() {
             continue;
         }
-        // Every transaction comes from a position; only manual ones count.
+        // Every transaction comes from a position. Only manual ones count.
         let Some(p) = portfolio
             .positions
             .iter()
@@ -153,10 +159,10 @@ fn price_manual_transactions(
     in_period
 }
 
-/// `start_point_stale` / `end_point_stale` for a stored snapshot whose
-/// dataStatus is stale, naming its stale positions and adding them to
-/// `stale_positions`. A line written before snapshots recorded per-position
-/// staleness still gets the warning, with an empty list.
+/// Adds a warning if a snapshot used prices that were too old.
+///
+/// The affected positions are added to `stale_positions`. Old snapshots did not
+/// store which positions were affected.
 fn note_stale_point(
     warnings: &mut Vec<Finding>,
     stale_positions: &mut Vec<String>,
@@ -202,6 +208,7 @@ fn note_stale_point(
 }
 
 impl PortfolioServer {
+    /// Creates a server for a loaded portfolio.
     pub fn new(served: ServedPortfolio) -> Self {
         Self {
             served: Arc::new(served),
@@ -219,7 +226,7 @@ impl PortfolioServer {
         }
     }
 
-    /// `invalid_argument` unless `class` is used by a position or the policy.
+    /// Returns an error unless a position or the policy uses the asset class.
     async fn check_class(
         &self,
         portfolio: &Portfolio,
@@ -270,8 +277,10 @@ impl PortfolioServer {
         }
     }
 
-    /// The valued portfolio, or `invalid_data` when the positions file does
-    /// not parse (it must not look like an empty portfolio).
+    /// Returns the portfolio with its prices, or an error if the file is not
+    /// valid.
+    ///
+    /// A broken file must not look like an empty portfolio.
     async fn portfolio(&self, refresh: bool) -> Result<Portfolio, ToolError> {
         self.check_data().await?;
         if refresh {
@@ -280,9 +289,10 @@ impl PortfolioServer {
         Ok(self.served.state.portfolio().await)
     }
 
-    /// `invalid_data` when the positions file does not parse. The message
-    /// names the file without its directory: paths are only shown on request
-    /// (`list_portfolios` `includePaths`).
+    /// Returns an error if the portfolio file is not valid.
+    ///
+    /// The message contains only the name of the file. Clients have to ask for
+    /// its path with `includePaths`.
     async fn check_data(&self) -> Result<(), ToolError> {
         match self.data_error().await {
             Some(message) => Err(ToolError::new("invalid_data", message)),
@@ -311,8 +321,8 @@ impl PortfolioServer {
         })
     }
 
-    /// The CLI context with follow-ups naming MCP tools instead of CLI
-    /// commands; `invalid_data` when the positions file does not parse.
+    /// Returns the summary for AI agents, with tool names instead of shell
+    /// commands.
     async fn context(&self) -> Result<crate::context::PortfolioContext, ToolError> {
         self.check_data().await?;
         // AppState::context without its never-failing Result.
@@ -452,10 +462,10 @@ impl PortfolioServer {
                 Vec::new(),
             ),
         };
-        // Finance A6: policy status, counts, breaches and `findings` come
+        // Policy status, counts, breaches and `findings` come
         // from the policy findings only. Data-quality warnings are added to
         // the top-level `warnings` but never change `policyStatus` or
-        // `counts`; `dataStatus` reports them.
+        // `counts`. `dataStatus` reports them.
         let same = |a: &Finding, b: &Finding| {
             a.code == b.code
                 && a.category == b.category
@@ -463,7 +473,7 @@ impl PortfolioServer {
                 && a.asset_class == b.asset_class
         };
         let mut policy_findings: Vec<Finding> = Vec::new();
-        // Answer 1: checks_incomplete is data quality, not a policy finding.
+        // `checks_incomplete` is data quality, not a policy finding.
         let (check_quality, findings): (Vec<Finding>, Vec<Finding>) = findings
             .into_iter()
             .partition(|f| f.category == Category::DataQuality);
@@ -491,7 +501,7 @@ impl PortfolioServer {
             .cloned()
             .collect();
         // Data-quality findings are their own category, so none repeats a
-        // policy warning; each one (e.g. one duplicate_ticker per ticker) is
+        // policy warning. Each one (e.g. one duplicate_ticker per ticker) is
         // kept.
         if min <= Severity::Warning {
             warnings.extend(
@@ -658,7 +668,7 @@ impl PortfolioServer {
             .skip(offset)
             .take(limit as usize)
             .collect();
-        // `complete` describes current values only (Finance A3); missing
+        // `complete` describes current values only. Missing
         // historic FX is reported via fxHistoricMissing and the warning.
         let meta = self.meta(&portfolio, warnings).await;
         Ok(Json(TransactionsOutput {
@@ -743,7 +753,7 @@ impl PortfolioServer {
         let first_snapshot = snaps.first().and_then(|s| snapshots::strict_date(&s.date));
         let (from, to) = period_window(input.period, today, first_snapshot, cfrom, cto)?;
         // Backstop: every period reports from <= to. Custom already errors
-        // when from > to; this catches a period that would otherwise invert.
+        // when from > to. This catches a period that would otherwise invert.
         debug_assert!(
             from <= to,
             "period window inverted: {from} > {to} ({:?})",
@@ -769,10 +779,10 @@ impl PortfolioServer {
         } else {
             snaps.iter().rev().find(|s| s.date <= to_s).cloned()
         };
-        // B1: the start is the last snapshot before the requested `from`, at
-        // most `max_age` days before the day before `from`; a historical end
+        // The start is the last snapshot before the requested `from`, at
+        // most `max_age` days before the day before `from`. A historical end
         // must lie inside the window. The reported `from` is this snapshot's
-        // date when one is used; lookups stay on the requested window.
+        // date when one is used. Lookups stay on the requested window.
         let max_age = i64::from(input.max_start_age_days.unwrap_or(match input.period {
             Period::Day | Period::Week => 3,
             Period::Month | Period::Mtd => 5,
@@ -832,7 +842,7 @@ impl PortfolioServer {
             end_is_live,
             skipped_lines: skipped.len(),
         };
-        // Finance N2/N3: name why each line was left out.
+        // Name why each line was left out.
         if !skipped.is_empty() {
             let mut reasons: std::collections::BTreeMap<&str, usize> = Default::default();
             for b in &skipped {
@@ -916,7 +926,7 @@ impl PortfolioServer {
         meta.complete = meta.complete && complete;
         meta.has_stale = has_stale;
         meta.data_status = analytics::data_status(meta.complete, has_stale).to_string();
-        // A live end is covered by stale_prices; stored points say which
+        // A live end is covered by stale_prices. Stored points say which
         // positions made them stale.
         note_stale_point(&mut warnings, &mut meta.stale_positions, "start", &start);
         if !end_is_live {
@@ -978,8 +988,8 @@ impl PortfolioServer {
                 .detail(json!({ "positionIds": appeared })),
             );
         }
-        // Finance B8: the purchase list must agree with what each snapshot
-        // recorded; an edit after the fact moves contributions silently.
+        // The purchase list must agree with what each snapshot
+        // recorded. An edit after the fact moves contributions silently.
         let checked: Vec<&snapshots::Snapshot> = std::iter::once(&start)
             .chain(
                 snaps
@@ -1012,7 +1022,7 @@ impl PortfolioServer {
                 .detail(json!({ "positionIds": ids, "snapshotDates": dates })),
             );
         }
-        // Finance B7: values in different base currencies cannot be compared.
+        // Values in different base currencies cannot be compared.
         let mut currencies: Vec<String> = std::iter::once(&start)
             .chain(
                 snaps
@@ -1081,7 +1091,7 @@ impl PortfolioServer {
         );
         points.push(end.clone());
         // Per snapshot step, then summed. A deposit and a later buy from cash
-        // match; one split over the whole span sees the same sign and does not.
+        // match. One split over the whole span sees the same sign and does not.
         perf::split_stepwise(&mut effects, &points, &txs);
         let (twr, method) = if points.iter().all(|p| p.complete) {
             perf::twr(&points, &txs)
@@ -1108,7 +1118,7 @@ impl PortfolioServer {
                 .detail(json!({ "method": method, "reason": "modified_dietz" })),
             );
         }
-        // Finance N1/S6: a buy or sell without a recorded price is valued at
+        // A buy or sell without a recorded price is valued at
         // the historic close of its date, an estimate.
         let estimated: Vec<&str> = txs
             .iter()
@@ -1297,8 +1307,8 @@ fn findings_catalog() -> serde_json::Value {
     })
 }
 
-/// rmcp reports argument deserialization failures (wrong type, unknown
-/// field) as plain text. Re-shape them like every other tool error.
+/// Converts the plain text errors of `rmcp` for invalid arguments to the format
+/// of all other tool errors.
 fn structured_argument_error(response: CallToolResponse) -> CallToolResponse {
     match argument_error(&response) {
         Some(rest) => ToolError::invalid(format!("invalid arguments: {rest}")).into_response(),
@@ -1306,8 +1316,8 @@ fn structured_argument_error(response: CallToolResponse) -> CallToolResponse {
     }
 }
 
-/// The detail of rmcp's plain-text argument deserialization error, if
-/// `response` is one.
+/// Returns the reason if `response` is an error from `rmcp` about invalid
+/// arguments.
 fn argument_error(response: &CallToolResponse) -> Option<&str> {
     const PREFIX: &str = "failed to deserialize parameters:";
     let CallToolResponse::Complete(result) = response else {
@@ -1671,7 +1681,7 @@ mod handler_tests {
         assert_eq!(file_label("ws/.."), "ws/..");
     }
 
-    /// Unpriced manual transactions get the holding's unit value; only those
+    /// Unpriced manual transactions get the holding's unit value. Only those
     /// dated in `(start, end]` are reported. A holding with nothing left,
     /// priced transactions, market positions and unknown ids are untouched.
     #[test]

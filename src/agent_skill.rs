@@ -1,16 +1,27 @@
-// Sourced from `templates/skills/portfolio-rs/SKILL.md` at the crate root
-// (plain Markdown, so it gets real syntax highlighting/linting and mirrors
-// exactly the file `skill_export` writes to disk).
+//! The built-in skill file that teaches AI agents how to use this program.
+
+/// The text of the skill file.
+///
+/// It comes from `templates/skills/portfolio-rs/SKILL.md` in this repository.
 pub const SKILL_CONTENT: &str = include_str!("../templates/skills/portfolio-rs/SKILL.md");
 
 use eyre::{Result, WrapErr};
 use std::fs;
 use std::path::Path;
 
+/// Prints the skill file.
 pub fn skill_show() {
     println!("{SKILL_CONTENT}");
 }
 
+/// Writes the skill to `portfolio-rs/SKILL.md` inside the directory `dir`.
+///
+/// Missing directories are created. An existing file is not replaced. If
+/// `dry_run` is `true`, the function only prints what it would create.
+///
+/// # Errors
+///
+/// Returns an error if a directory or the file cannot be written.
 pub fn skill_export(dir: &str, dry_run: bool) -> Result<()> {
     let base = Path::new(dir);
     let skill_dir = base.join("portfolio-rs");
@@ -50,6 +61,7 @@ pub fn skill_export(dir: &str, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+/// Prints how to view and install the skill.
 pub fn skill_path() {
     println!("Built-in skill: portfolio-rs");
     println!("  Use 'portfolio_rs agent skill show' to view the skill content.");

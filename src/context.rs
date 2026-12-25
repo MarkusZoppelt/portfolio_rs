@@ -1,3 +1,5 @@
+//! A summary of a portfolio for AI agents, as Markdown or JSON.
+
 use std::{cmp::Ordering, collections::HashMap};
 
 use chrono::Local;
@@ -14,13 +16,21 @@ const SINGLE_POSITION_CONCENTRATION_THRESHOLD: f64 = 25.0;
 const ASSET_CLASS_CONCENTRATION_THRESHOLD: f64 = 60.0;
 const LOW_CASH_THRESHOLD: f64 = 2.0;
 
+/// The format of a portfolio summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextOutputFormat {
+    /// Text for people and language models.
     Markdown,
+    /// Structured data for programs.
     Json,
 }
 
 impl ContextOutputFormat {
+    /// Parses `markdown`, `md` or `json`, in upper or lower case.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for any other text.
     pub fn parse(value: &str) -> Result<Self> {
         match value.trim().to_lowercase().as_str() {
             "markdown" | "md" => Ok(Self::Markdown),
@@ -32,6 +42,11 @@ impl ContextOutputFormat {
     }
 }
 
+/// A summary of a portfolio with its allocation, positions and possible
+/// problems.
+///
+/// Use [`PortfolioContext::to_markdown`] or [`PortfolioContext::to_json`] to
+/// read it.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PortfolioContext {
@@ -44,24 +59,28 @@ pub struct PortfolioContext {
     risk_flags: Vec<String>,
     data_quality_flags: Vec<String>,
     follow_up_commands: Vec<String>,
-    /// False when a position has no price or FX rate: totals cover only the
-    /// priced positions and their values/weights are null.
+    /// `false` if the value of a position is not known. Totals then cover only
+    /// the other positions, and all shares are null.
     complete: bool,
     cash_buffer: CashBuffer,
 }
 
-/// Cash against the policy's `minimum_cash_amount`, in the base currency.
-/// `surplus` is `actual - minimum` (negative = shortfall); `minimum` and
-/// `surplus` are null without a policy minimum.
+/// The cash in the portfolio compared with the minimum in the policy, in the
+/// base currency.
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CashBuffer {
+    /// The minimum in the policy. Null without one.
     pub minimum: Option<f64>,
+    /// The current cash.
     pub actual: f64,
+    /// The current cash minus the minimum. Negative if there is too little
+    /// cash, and null without a minimum.
     pub surplus: Option<f64>,
 }
 
 impl CashBuffer {
+    /// Compares the cash in `portfolio` with the minimum in `policy`.
     pub fn new(portfolio: &Portfolio, policy: Option<&Policy>) -> Self {
         let cash = portfolio.positions.iter().filter(|p| p.is_cash());
         let actual = saturating_sum(cash.map(|p| p.balance_dec()));
@@ -76,8 +95,9 @@ impl CashBuffer {
     }
 }
 
-/// JSON money and percentages carry 2 decimals (the markdown formats them the
-/// same way); internal values keep full precision for the risk flags.
+/// Writes a number with at most two decimal places.
+///
+/// The unrounded value is still used to check limits.
 fn round2<S: serde::Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_f64(((v * 100.0).round() / 100.0) + 0.0)
 }
@@ -92,10 +112,9 @@ fn round2_opt<S: serde::Serializer>(v: &Option<f64>, s: S) -> Result<S::Ok, S::E
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextSummary {
-    /// Banner first in the summary; null when every position is priced.
+    /// A warning that data is missing. Null if every position has a value.
     incomplete: Option<String>,
-    /// complete | partial | stale (some price or FX rate older than the
-    /// stale threshold).
+    /// `complete`, `partial` or `stale`.
     data_status: &'static str,
     #[serde(serialize_with = "round2")]
     total_value: f64,
@@ -103,8 +122,7 @@ struct ContextSummary {
     cash_value: f64,
     #[serde(serialize_with = "round2")]
     securities_value: f64,
-    /// Null when incomplete: the total misses the unpriced positions, so the
-    /// cash share would be overstated.
+    /// Null if a position has no value, because the share would be too high.
     #[serde(serialize_with = "round2_opt")]
     cash_percent: Option<f64>,
     position_count: usize,
@@ -117,7 +135,7 @@ struct ContextSummary {
 #[serde(rename_all = "camelCase")]
 struct AllocationContext {
     asset_class: String,
-    /// Null when a position in the class is unpriced.
+    /// Null if a position in the class has no value.
     #[serde(serialize_with = "round2_opt")]
     value: Option<f64>,
     #[serde(serialize_with = "round2_opt")]
@@ -132,20 +150,21 @@ struct PositionContext {
     ticker: Option<String>,
     asset_class: String,
     quantity: f64,
-    /// Latest price in `priceCurrency` (the quote currency, not the base).
+    /// The latest price in `priceCurrency`.
     #[serde(serialize_with = "round2_opt")]
     price: Option<f64>,
     price_currency: Option<String>,
-    /// Provider timestamp of `price` (RFC 3339); null when not reported.
+    /// The time of the price as an RFC 3339 string. Null if it is not known.
     price_as_of: Option<String>,
-    /// True when the price or its FX rate is older than the stale threshold.
+    /// Whether the price or the exchange rate is too old.
     is_stale: bool,
-    /// Base-currency value; null when the price or FX rate is unknown.
+    /// The value in the base currency. Null if the price or the exchange rate
+    /// is not known.
     #[serde(serialize_with = "round2_opt")]
     value: Option<f64>,
     #[serde(serialize_with = "round2_opt")]
     weight_percent: Option<f64>,
-    /// Average cost in `priceCurrency`.
+    /// The average purchase price in `priceCurrency`.
     #[serde(serialize_with = "round2_opt")]
     average_cost: Option<f64>,
     #[serde(serialize_with = "round2_opt")]
@@ -161,14 +180,19 @@ struct PositionContext {
 }
 
 impl PortfolioContext {
+    /// Creates a summary without a policy.
+    ///
+    /// `currency` is the base currency. `network_status` is ignored, because
+    /// the status is determined from the quotes in `portfolio`.
     pub fn from_portfolio(portfolio: &Portfolio, currency: &str, network_status: &str) -> Self {
         Self::from_portfolio_with_policy(portfolio, currency, network_status, None)
     }
 
-    /// Like [`Self::from_portfolio`], but the single-position risk flag uses
-    /// the policy's `single_position_limit_percent` (default 25 %), so it
-    /// agrees with `review` and `check_policy`. Cash is never a "position"
-    /// for that limit.
+    /// Creates a summary that also uses the limits of `policy`.
+    ///
+    /// The policy sets the limit for a single position and the cash reserve.
+    /// Without one, the limit is 25%. See [`PortfolioContext::from_portfolio`]
+    /// for the other arguments.
     pub fn from_portfolio_with_policy(
         portfolio: &Portfolio,
         currency: &str,
@@ -244,7 +268,7 @@ impl PortfolioContext {
                 ticker: position.ticker().map(ToString::to_string),
                 asset_class,
                 quantity: to_f64(position.quantity_dec()),
-                // Native quote even without FX; only `value` needs the rate.
+                // Native quote even without FX. Only `value` needs the rate.
                 price: (position.ticker().is_some() && position.has_native_price())
                     .then(|| position.market_price()),
                 // Unknown stays null: never label a foreign quote as base.
@@ -294,7 +318,7 @@ impl PortfolioContext {
             })
             .collect::<Vec<_>>();
         let key = |v: Option<f64>| v.unwrap_or(f64::NEG_INFINITY);
-        // Value descending, unknown values last; ties by name so the order is
+        // Value descending, unknown values last. Ties by name so the order is
         // deterministic (the class map is a HashMap).
         allocation.sort_by(|a, b| {
             key(b.value)
@@ -312,7 +336,7 @@ impl PortfolioContext {
         let complete = positions.iter().all(|p| p.value.is_some());
         let unpriced = positions.iter().filter(|p| p.value.is_none()).count();
         if !complete {
-            // Every weight against a partial total is overstated; null them
+            // Every weight against a partial total is overstated. Null them
             // all (positions, allocation, summary) and show the range-free
             // values only.
             for p in &mut positions {
@@ -397,15 +421,23 @@ impl PortfolioContext {
         }
     }
 
-    /// Replace the suggested follow-ups (MCP names its tools instead of CLI commands).
+    /// Replaces the commands that the summary suggests at the end.
+    ///
+    /// The MCP server uses this to name its tools instead of shell commands.
     pub fn set_follow_up_commands(&mut self, commands: Vec<String>) {
         self.follow_up_commands = commands;
     }
 
+    /// Returns the summary as formatted JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the summary cannot be converted.
     pub fn to_json(&self) -> Result<String> {
         serde_json::to_string_pretty(self).map_err(Into::into)
     }
 
+    /// Returns the summary as a Markdown document.
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
 
@@ -631,7 +663,7 @@ fn push_list(out: &mut String, items: &[String]) {
     }
 }
 
-/// The incomplete banner shown first in the summary and in context.md.
+/// Returns the warning that is shown first if positions have no value.
 fn incomplete_banner(unpriced: usize) -> String {
     format!(
         "INCOMPLETE: {unpriced} unpriced position(s). Totals cover priced positions only; weights and shares are not shown."

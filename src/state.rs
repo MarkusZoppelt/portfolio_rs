@@ -1,9 +1,8 @@
-//! Shared application state and serializable DTOs.
+//! The state of an application that shows and changes one portfolio.
 //!
-//! [`AppState`] is the embedding-friendly facade over the portfolio domain:
-//! the HTTP API server and external GUIs (e.g. a Tauri app) drive the
-//! application exclusively through it. All DTOs serialize as `camelCase`
-//! JSON so they can be consumed directly by web frontends.
+//! [`AppState`] is the main interface for the HTTP API and for graphical user
+//! interfaces. It returns the types whose names end in `Dto`. Their JSON fields
+//! are in camelCase, so that web frontends can use them directly.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -40,8 +39,8 @@ use crate::{
 #[path = "state_io.rs"]
 mod io;
 
-/// How long a fetched portfolio (with live quotes) stays fresh before the
-/// next [`AppState::portfolio`] call re-fetches quotes.
+/// How long loaded prices are reused before [`AppState::portfolio`] loads them
+/// again.
 const PORTFOLIO_CACHE_TTL: Duration = Duration::from_secs(60);
 
 struct CachedPortfolio {
@@ -49,17 +48,48 @@ struct CachedPortfolio {
     fetched_at: Instant,
 }
 
-/// Shared mutable state wrapped for async access.
+/// An open portfolio, its policy and its latest prices.
+///
+/// All functions take `&self`, so an application can share one state between
+/// tasks, for example in an [`Arc`].
+///
+/// Changes to positions happen in memory. Call [`AppState::save`] to write them
+/// to the portfolio file.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::{AnyProvider, AppState};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() {
+/// let state = AppState::with_quotes("EUR".to_string(), AnyProvider::Offline);
+/// let json = r#"[{"Name": "Savings", "AssetClass": "Cash", "Amount": 250.0}]"#;
+/// state.set_positions_json(json.to_string()).await;
+///
+/// assert_eq!(state.portfolio_summary().await.total_value, 250.0);
+/// # }
+/// ```
 pub struct AppState {
+    /// The positions as JSON text, including fields that this app does not
+    /// know.
+    ///
+    /// Prefer [`AppState::set_positions_json`] to change it. That also loads
+    /// new prices.
     pub positions_json: RwLock<String>,
+    /// The path of the open portfolio file.
     pub file_path: RwLock<Option<String>>,
+    /// The path of the open workspace.
     pub workspace_dir: RwLock<Option<String>>,
+    /// The active policy.
     pub policy: RwLock<Option<Policy>>,
+    /// The base currency. Prefer [`AppState::set_currency`] to change it.
     pub currency: RwLock<String>,
+    /// How many prices could be loaded the last time.
     pub network_status: RwLock<NetworkStatus>,
     portfolio_cache: RwLock<Option<CachedPortfolio>>,
     quotes: AnyProvider,
-    /// Prices (and FX rates) older than this many days are stale.
+    /// The number of days after which a price is stale.
     stale_after_days: i64,
 }
 
@@ -70,6 +100,10 @@ fn path_to_string(path: &Path) -> Result<String> {
 }
 
 impl AppState {
+    /// Creates a state without a portfolio.
+    ///
+    /// `currency` is the base currency. The quote source comes from
+    /// [`AnyProvider::configured`].
     pub fn new(currency: String) -> Self {
         Self {
             positions_json: RwLock::new(String::from("[]")),
@@ -84,7 +118,7 @@ impl AppState {
         }
     }
 
-    /// [`Self::new`] with an explicit quote provider (tests, offline mode).
+    /// Creates a state without a portfolio that gets its prices from `quotes`.
     pub fn with_quotes(currency: String, quotes: AnyProvider) -> Self {
         Self {
             quotes,
@@ -92,17 +126,31 @@ impl AppState {
         }
     }
 
-    /// Set the stale threshold in days (default 3).
+    /// Sets the number of days after which a price is stale.
+    ///
+    /// The default is
+    /// [`DEFAULT_STALE_AFTER_DAYS`](crate::position::DEFAULT_STALE_AFTER_DAYS).
     pub fn with_stale_after(mut self, days: i64) -> Self {
         self.stale_after_days = days;
         self
     }
 
+    /// Returns the number of days after which a price is stale.
     pub fn stale_after_days(&self) -> i64 {
         self.stale_after_days
     }
 
-    /// Load a portfolio file (plaintext or `.gpg`) into state.
+    /// Opens a portfolio file and loads its prices.
+    ///
+    /// The file can be encrypted if its name ends in `.gpg`. An open workspace
+    /// is closed. The active policy does not change.
+    ///
+    /// A file that is not valid JSON is not an error here. Use
+    /// [`AppState::positions_error`] to check it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read or decrypted.
     pub async fn load_file(&self, path: &str) -> Result<()> {
         let data = load_portfolio_file(path)
             .wrap_err_with(|| format!("failed to load portfolio file: {path}"))?;
@@ -123,7 +171,7 @@ impl AppState {
         Ok(())
     }
 
-    /// [`Self::load_workspace`] with an explicit config writer.
+    /// Implements [`AppState::load_workspace`]. `save` writes the config.
     async fn load_workspace_with(
         &self,
         dir: &str,
@@ -157,7 +205,7 @@ impl AppState {
         save(cfg)
     }
 
-    /// [`Self::load_simple_file`] with an explicit config writer.
+    /// Implements [`AppState::load_simple_file`]. `save` writes the config.
     async fn load_simple_file_with(
         &self,
         path: &str,
@@ -169,7 +217,15 @@ impl AppState {
         save(cfg)
     }
 
-    /// Load or reload policy from the default workspace location or an explicit path.
+    /// Loads a policy file and makes it the active policy.
+    ///
+    /// Without `explicit_path`, this loads `portfolio/policy.toml` from the
+    /// open workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is neither a path nor a workspace, or if the
+    /// file is not a valid policy.
     pub async fn load_policy(&self, explicit_path: Option<String>) -> Result<()> {
         let path = if let Some(p) = explicit_path {
             p
@@ -186,7 +242,12 @@ impl AppState {
         Ok(())
     }
 
-    /// Set the active policy directly from a TOML string.
+    /// Parses a policy and makes it the active policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `toml` is not a valid policy. The active policy does
+    /// not change then.
     pub async fn set_policy_from_toml(&self, toml: &str) -> Result<()> {
         let policy = toml
             .parse::<Policy>()
@@ -196,15 +257,19 @@ impl AppState {
         Ok(())
     }
 
+    /// Returns the path of the open workspace, if there is one.
     pub async fn workspace_dir(&self) -> Option<String> {
         self.workspace_dir.read().await.clone()
     }
 
+    /// Returns the active policy, if there is one.
     pub async fn policy(&self) -> Option<Policy> {
         self.policy.read().await.clone()
     }
 
-    /// Resolve the effective policy file path.
+    /// Returns the path where the open workspace has its policy.
+    ///
+    /// The file may not exist. Returns `None` if no workspace is open.
     pub async fn policy_path(&self) -> Option<String> {
         if let Some(dir) = self.workspace_dir.read().await.clone() {
             let path = PathBuf::from(dir).join("portfolio/policy.toml");
@@ -213,7 +278,11 @@ impl AppState {
         None
     }
 
-    /// Replace the raw JSON and refresh live prices.
+    /// Replaces all positions with the ones in `json` and loads their prices.
+    ///
+    /// Positions without an id get one. Text that is not valid JSON is kept as
+    /// it is, and the portfolio is empty. Use [`AppState::positions_error`] to
+    /// check it.
     pub async fn set_positions_json(&self, json: String) {
         let json = with_position_ids(json);
         {
@@ -224,8 +293,9 @@ impl AppState {
         self.refresh_prices().await;
     }
 
-    /// Re-fetch live prices for the currently loaded positions, bypassing
-    /// the portfolio cache.
+    /// Loads the latest prices now, even if the current ones are still fresh.
+    ///
+    /// Positions without a name get the one from the quote source.
     pub async fn refresh_prices(&self) {
         // Unparseable JSON values as an empty portfolio. Keep the text as
         // written instead of replacing it with "[]", which a save would write.
@@ -240,8 +310,9 @@ impl AppState {
         add_fetched_names(&mut positions_json, &portfolio);
     }
 
-    /// Why the loaded positions JSON does not parse, or `None` when it does.
-    /// The error names the loaded file (or "the positions data" when none is).
+    /// Returns the reason why the positions cannot be parsed.
+    ///
+    /// Returns `None` if they are valid.
     pub async fn positions_error(&self) -> Option<PositionsParseError> {
         let file = self
             .file_path()
@@ -250,11 +321,10 @@ impl AppState {
         check_positions(&file, &self.positions_json.read().await).err()
     }
 
-    /// Build a live portfolio from the current JSON.
+    /// Returns the portfolio with its latest prices.
     ///
-    /// Results are cached for a short TTL so bursts of reads (e.g. several
-    /// HTTP requests) do not hammer the quote provider. Use
-    /// [`AppState::refresh_prices`] to force a re-fetch.
+    /// Prices are reused for a minute. Use [`AppState::refresh_prices`] to load
+    /// them earlier.
     pub async fn portfolio(&self) -> Portfolio {
         {
             let cache = self.portfolio_cache.read().await;
@@ -267,7 +337,7 @@ impl AppState {
         self.fetch_portfolio().await
     }
 
-    /// Fetch live quotes, update the network status, and refill the cache.
+    /// Loads the latest prices and updates the network status and the cache.
     async fn fetch_portfolio(&self) -> Portfolio {
         let json = self.positions_json.read().await.clone();
         let currency = self.currency().await;
@@ -282,9 +352,9 @@ impl AppState {
         portfolio
     }
 
-    /// Cache `portfolio` if it still matches the current state.
+    /// Stores `portfolio` in the cache if it still matches the current state.
     ///
-    /// `json` and `currency` are the positions and base currency it was
+    /// `json` and `currency` are the positions and the base currency it was
     /// created from. If one of them changed since then, `portfolio` is out of
     /// date and the cache stays empty.
     async fn cache_portfolio_if_current(&self, portfolio: &Portfolio, json: &str, currency: &str) {
@@ -300,19 +370,24 @@ impl AppState {
         }
     }
 
-    /// Drop the cached portfolio so the next read re-fetches quotes.
+    /// Clears the cache, so that the next read loads new prices.
     async fn invalidate_portfolio_cache(&self) {
         *self.portfolio_cache.write().await = None;
     }
 
+    /// Returns the path of the open portfolio file, if there is one.
     pub async fn file_path(&self) -> Option<String> {
         self.file_path.read().await.clone()
     }
 
+    /// Returns the base currency.
     pub async fn currency(&self) -> String {
         self.currency.read().await.clone()
     }
 
+    /// Sets the base currency.
+    ///
+    /// The next read loads new exchange rates.
     pub async fn set_currency(&self, currency: String) {
         {
             let mut cur = self.currency.write().await;
@@ -322,11 +397,16 @@ impl AppState {
         self.invalidate_portfolio_cache().await;
     }
 
-    /// Persist the current positions back to the original file.
+    /// Writes the positions to the open portfolio file.
     ///
-    /// Refuses to write `.gpg`-backed portfolios: decrypted content must
-    /// never be written to disk. The write is atomic and keeps a single
-    /// `.bak` beside the file.
+    /// The file is replaced in one step, and the old version is kept with the
+    /// ending `.bak`. Positions without an id get one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no file is open, the file is encrypted or it cannot
+    /// be written. Encrypted files are never written, because that would put
+    /// decrypted data on the disk.
     pub async fn save(&self) -> Result<()> {
         // Hold both locks until the file is written. Otherwise another file
         // could be loaded in between, or a slower save could replace a newer
@@ -352,7 +432,7 @@ impl AppState {
         Ok(())
     }
 
-    /// Whether the loaded portfolio can be persisted with [`AppState::save`].
+    /// Returns `true` if a portfolio file is open that is not encrypted.
     pub async fn can_save(&self) -> bool {
         matches!(
             self.file_path.read().await.as_deref(),
@@ -360,6 +440,7 @@ impl AppState {
         )
     }
 
+    /// Returns all positions.
     pub async fn positions(&self) -> Vec<PositionDto> {
         let portfolio = self.portfolio().await;
         portfolio
@@ -370,11 +451,23 @@ impl AppState {
             .collect()
     }
 
-    pub async fn position(&self, id: usize) -> Result<PositionDto> {
-        self.position_by_key(&PositionKey::Index(id)).await
+    /// Returns the position at `index` in the portfolio file.
+    ///
+    /// An index changes when positions are added or deleted. Use
+    /// [`AppState::position_by_key`] with a stable id instead if you can.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no such position.
+    pub async fn position(&self, index: usize) -> Result<PositionDto> {
+        self.position_by_key(&PositionKey::Index(index)).await
     }
 
-    /// Look up a position by stable `pos_` id or (legacy) array index.
+    /// Returns the position with the given id or index.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no such position.
     pub async fn position_by_key(&self, key: &PositionKey) -> Result<PositionDto> {
         let portfolio = self.portfolio().await;
         key.index_in(&portfolio.positions)
@@ -382,13 +475,14 @@ impl AppState {
             .ok_or_else(|| eyre!("position not found"))
     }
 
+    /// Returns the totals, the allocation and all positions.
     pub async fn portfolio_summary(&self) -> PortfolioSummaryDto {
         let portfolio = self.portfolio().await;
         let breakdown = portfolio.value_breakdown();
         let allocation = portfolio.allocation();
 
         // Same scope as the CLI and TUI: securities with a price and a
-        // complete cost basis; cash and the rest are excluded (and flagged
+        // complete cost basis. Cash and the rest are excluded (and flagged
         // per position via `invested: null`).
         let (total_invested, total_pnl) = portfolio.cost_basis_totals_dec();
         let positions: Vec<PositionDto> = portfolio
@@ -422,6 +516,7 @@ impl AppState {
         }
     }
 
+    /// Returns the value and the share of each asset class, largest share first.
     pub async fn allocation(&self) -> Vec<AllocationItemDto> {
         let portfolio = self.portfolio().await;
         let total = portfolio.total_value_dec();
@@ -436,6 +531,7 @@ impl AppState {
             .collect()
     }
 
+    /// Returns the profit or loss and the largest price changes of the day.
     pub async fn performance(&self) -> PerformanceDto {
         let portfolio = self.portfolio().await;
         let breakdown = portfolio.value_breakdown();
@@ -471,15 +567,15 @@ impl AppState {
         }
     }
 
-    /// Add a position and return it with its new id.
+    /// Adds a position and returns it with its new id.
     ///
-    /// The change is in memory only. Call [`AppState::save`] to write it to
-    /// the portfolio file.
+    /// The change is in memory only. Call [`AppState::save`] to write it to the
+    /// portfolio file.
     ///
     /// # Errors
     ///
-    /// Returns an [`InvalidPositionError`] if `req` contains an unusable
-    /// value: an empty asset class, a number beyond
+    /// Returns an [`InvalidPositionError`] if `req` contains an unusable value:
+    /// an empty asset class, a number beyond
     /// [`MAX_STORABLE_VALUE`](crate::money::MAX_STORABLE_VALUE), a negative
     /// purchase price, or a purchase date that cannot be read. Also returns an
     /// error if the current positions are not valid JSON.
@@ -527,14 +623,15 @@ impl AppState {
         Ok(dto)
     }
 
-    /// Change the position at index `id` and return the result.
+    /// Changes the position at `index` in the portfolio file and returns the
+    /// result.
     ///
-    /// Fields that are `None` in `req` keep their value. If `purchases` is
-    /// set, it replaces the whole list. Fields in the portfolio file that this
-    /// app does not know are kept.
+    /// Fields that are `None` in `req` keep their value. If `purchases` is set,
+    /// it replaces the whole list. Fields in the portfolio file that this app
+    /// does not know are kept.
     ///
-    /// The change is in memory only. Call [`AppState::save`] to write it to
-    /// the portfolio file.
+    /// The change is in memory only. Call [`AppState::save`] to write it to the
+    /// portfolio file.
     ///
     /// # Errors
     ///
@@ -543,14 +640,20 @@ impl AppState {
     /// not exist or the current positions are not valid JSON.
     pub async fn update_position(
         &self,
-        id: usize,
+        index: usize,
         req: UpdatePositionRequest,
     ) -> Result<PositionDto> {
-        self.update_position_by_key(&PositionKey::Index(id), req)
+        self.update_position_by_key(&PositionKey::Index(index), req)
             .await
     }
 
-    /// [`AppState::update_position`] by stable `pos_` id or (legacy) index.
+    /// Changes the position with the given id or index and returns the result.
+    ///
+    /// This works like [`AppState::update_position`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`AppState::update_position`].
     pub async fn update_position_by_key(
         &self,
         key: &PositionKey,
@@ -606,20 +709,27 @@ impl AppState {
         Ok(dto)
     }
 
-    /// Remove the position at index `id`.
+    /// Removes the position at `index` in the portfolio file.
     ///
-    /// The change is in memory only. Call [`AppState::save`] to write it to
-    /// the portfolio file.
+    /// The change is in memory only. Call [`AppState::save`] to write it to the
+    /// portfolio file.
     ///
     /// # Errors
     ///
-    /// Returns an error if the position does not exist or the current
-    /// positions are not valid JSON.
-    pub async fn delete_position(&self, id: usize) -> Result<()> {
-        self.delete_position_by_key(&PositionKey::Index(id)).await
+    /// Returns an error if the position does not exist or the current positions
+    /// are not valid JSON.
+    pub async fn delete_position(&self, index: usize) -> Result<()> {
+        self.delete_position_by_key(&PositionKey::Index(index))
+            .await
     }
 
-    /// [`AppState::delete_position`] by stable `pos_` id or (legacy) index.
+    /// Removes the position with the given id or index.
+    ///
+    /// This works like [`AppState::delete_position`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`AppState::delete_position`].
     pub async fn delete_position_by_key(&self, key: &PositionKey) -> Result<()> {
         {
             let mut json = self.positions_json.write().await;
@@ -636,7 +746,13 @@ impl AppState {
         Ok(())
     }
 
-    /// Build a portfolio context briefing from the currently loaded portfolio.
+    /// Returns a summary for AI agents.
+    ///
+    /// It uses the limits of the active policy, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// This function currently always returns `Ok`.
     pub async fn context(&self) -> Result<PortfolioContext> {
         let portfolio = self.portfolio().await;
         let currency = self.currency.read().await.clone();
@@ -650,7 +766,11 @@ impl AppState {
         ))
     }
 
-    /// Review the current portfolio against the loaded policy.
+    /// Compares the portfolio with the active policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no active policy.
     pub async fn review(&self) -> Result<Review> {
         let portfolio = self.portfolio().await;
         let policy = self.required_policy().await?;
@@ -661,7 +781,12 @@ impl AppState {
         ))
     }
 
-    /// Simulate rebalancing scenarios against the loaded policy.
+    /// Calculates the trades that would bring the portfolio back to the active
+    /// policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no active policy.
     pub async fn simulation(&self) -> Result<RebalanceSimulation> {
         let portfolio = self.portfolio().await;
         let policy = self.required_policy().await?;
@@ -678,7 +803,7 @@ impl AppState {
             .ok_or_else(|| eyre!("no investment policy is loaded"))
     }
 
-    /// `dir`, else the loaded workspace directory.
+    /// Returns `dir`, or the open workspace if it is `None`.
     async fn dir_or_workspace(&self, dir: Option<String>) -> Result<String> {
         match dir {
             Some(dir) => Ok(dir),
@@ -689,12 +814,26 @@ impl AppState {
         }
     }
 
-    /// Run a workspace health check.
+    /// Checks a workspace for common problems.
+    ///
+    /// Without `dir`, this checks the open workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is neither a directory nor a workspace.
     pub async fn run_doctor(&self, dir: Option<String>) -> Result<WorkspaceHealth> {
         check_workspace(&self.dir_or_workspace(dir).await?)
     }
 
-    /// Validate the currently loaded portfolio file.
+    /// Checks the open portfolio file.
+    ///
+    /// This reads the file again, so changes that were not saved are not
+    /// checked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no file is open or it is not a valid list of
+    /// positions.
     pub async fn validate_portfolio(&self) -> Result<ValidationReport> {
         let file_path = self
             .file_path()
@@ -703,7 +842,15 @@ impl AppState {
         validate_portfolio_file(&file_path)
     }
 
-    /// Generate a weekly Markdown report.
+    /// Writes a weekly report for today to the workspace `dir`.
+    ///
+    /// Without `dir`, this uses the open workspace. If `dry_run` is `true`, no
+    /// file is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no workspace, the report already exists or
+    /// it cannot be written.
     pub async fn generate_report(
         &self,
         dir: Option<String>,
@@ -732,7 +879,15 @@ impl AppState {
         })
     }
 
-    /// Draft a structured decision record.
+    /// Writes a draft of a decision record to the workspace `dir`.
+    ///
+    /// Without `dir`, this uses the open workspace. Without `title`, it uses
+    /// [`DEFAULT_DECISION_TITLE`]. If `dry_run` is `true`, no file is written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there is no workspace, the record already exists or
+    /// it cannot be written.
     pub async fn draft_decision(
         &self,
         title: Option<String>,
@@ -762,8 +917,8 @@ impl AppState {
         })
     }
 
-    /// The portfolio file (empty when none is loaded) and policy file that
-    /// reports and decision drafts are built from.
+    /// Returns the paths of the portfolio file and the policy file for a report.
+    /// The first one is empty if no file is open.
     async fn report_inputs(&self) -> (String, String) {
         let filename = self.file_path().await.unwrap_or_default();
         let policy_file = self
@@ -774,174 +929,264 @@ impl AppState {
     }
 }
 
+/// A position with its current value.
+///
+/// Amounts are in the base currency unless noted otherwise. A field is `None`
+/// if its value is not known.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PositionDto {
-    /// Array index (legacy; unstable across inserts and deletes).
+    /// The index in the portfolio file. It changes when positions are added or
+    /// deleted.
     pub id: usize,
-    /// Stable `pos_` id. Use this in `/api/positions/{id}`.
+    /// The stable id, which starts with `pos_`.
     #[serde(default)]
     pub position_id: Option<String>,
+    /// The name, if the position has one.
     pub name: Option<String>,
+    /// The ticker symbol. Cash and manual positions have none.
     pub ticker: Option<String>,
+    /// The asset class, such as `Stocks` or `Cash`.
     pub asset_class: String,
+    /// The number of units, the balance of a cash position or the value of a
+    /// manual one.
     pub amount: f64,
+    /// The latest price in the currency of the quote, or 0 if there is none.
     pub price: f64,
+    /// The current value, or 0 if there is no usable price.
     pub value: f64,
+    /// The unrealized profit or loss.
     pub pnl: Option<f64>,
+    /// The unrealized profit or loss in percent of `invested`.
     pub pnl_percent: Option<f64>,
+    /// The change since the previous close in percent.
     pub day_change_percent: Option<f64>,
+    /// The average purchase price per unit in the currency of the quote.
     pub average_cost: Option<f64>,
+    /// The purchase cost of the units that are still held.
     pub invested: Option<f64>,
+    /// The purchases and sales, in the order of the file.
     pub purchases: Vec<PurchaseDto>,
 }
 
+/// A purchase or sale of a position.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PurchaseDto {
+    /// The date as written in the file.
     pub date: Option<String>,
+    /// The number of units. Negative for a sale.
     pub quantity: f64,
+    /// The recorded price per unit in the currency of the quote. Never an
+    /// estimate.
     pub price: Option<f64>,
+    /// The recorded fees.
     pub fees: Option<f64>,
 }
 
+/// The totals of a portfolio, in the base currency.
+///
+/// Positions without a usable price are left out of the totals. Check
+/// `complete` to find out whether there are any.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PortfolioSummaryDto {
+    /// The total value, including cash.
     pub total_value: f64,
+    /// The purchase cost of all positions where it is known. Cash is not
+    /// included.
     pub total_invested: f64,
+    /// The unrealized profit or loss of the same positions.
     pub total_pnl: f64,
+    /// The unrealized profit or loss in percent of `total_invested`, or 0 if
+    /// nothing was invested.
     pub pnl_percent: f64,
+    /// The change of the total value since the previous close.
     pub day_change: f64,
+    /// The change of the total value since the previous close in percent.
     pub day_change_percent: f64,
+    /// The value of all cash positions.
     pub cash_value: f64,
+    /// The value of all other positions.
     pub securities_value: f64,
+    /// The share of each asset class in percent.
     pub allocation: HashMap<String, f64>,
+    /// All positions, including those without a price.
     pub positions: Vec<PositionDto>,
-    /// Some price or FX rate is older than the stale threshold.
+    /// Whether a price or an exchange rate is too old.
     #[serde(default)]
     pub has_stale: bool,
-    /// Every ticker position has a value.
+    /// Whether every position with a ticker has a usable price.
     #[serde(default)]
     pub complete: bool,
-    /// complete | partial | stale. `get_performance` may also report
-    /// `insufficient_history`; this summary does not.
+    /// `complete`, `partial` or `stale`.
+    ///
+    /// `partial` means that a price is missing. `stale` means that all prices
+    /// are known, but at least one is too old.
     #[serde(default)]
     pub data_status: String,
 }
 
+/// The share of one asset class.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocationItemDto {
+    /// The name of the asset class.
     pub asset_class: String,
+    /// The share of the total value in percent.
     pub percent: f64,
+    /// The value in the base currency.
     pub value: f64,
 }
 
+/// The profit or loss of a portfolio, in the base currency.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceDto {
+    /// The total value, including cash.
     pub total_value: f64,
+    /// The value of all positions that are not cash.
     pub securities_value: f64,
+    /// The value of all cash positions.
     pub cash_value: f64,
+    /// The purchase cost of all positions where it is known. Cash is not
+    /// included.
     pub invested: f64,
+    /// The unrealized profit or loss of the same positions.
     pub unrealized_pnl: f64,
+    /// The unrealized profit or loss in percent of `invested`, or 0 if nothing
+    /// was invested.
     pub pnl_percent: f64,
+    /// The change of the total value since the previous close.
     pub day_pnl: f64,
+    /// The change of the total value since the previous close in percent.
     pub day_percent: f64,
+    /// Up to three positions with the largest gains of the day in percent.
     pub top_gainers: Vec<TopMoverDto>,
+    /// Up to three positions with the largest losses of the day in percent.
     pub top_losers: Vec<TopMoverDto>,
 }
 
+/// The change of one position since the previous close.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct TopMoverDto {
+    /// The name of the position.
     pub name: String,
+    /// The change in percent.
     pub percent: f64,
+    /// The change in the base currency.
     pub pnl: f64,
 }
 
+/// The data for a new position. See [`AppState::add_position`].
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePositionRequest {
+    /// The name. Without one, the name comes from the quote source.
     pub name: Option<String>,
+    /// The ticker symbol. Leave it out for cash and manual positions.
     pub ticker: Option<String>,
+    /// The asset class, such as `Stocks` or `Cash`. Must not be empty.
     pub asset_class: String,
+    /// The number of units, the balance of a cash position or the value of a
+    /// manual one.
+    ///
+    /// If there are purchases, the sum of their quantities is used instead.
     pub amount: f64,
+    /// The purchases and sales. Can be empty.
     pub purchases: Vec<CreatePurchaseRequest>,
 }
 
+/// The data for a purchase or sale.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatePurchaseRequest {
+    /// The date. See [`parse_purchase_date`] for the accepted formats.
     pub date: Option<String>,
+    /// The number of units. Negative for a sale.
     pub quantity: f64,
+    /// The price per unit in the currency of the quote. Must not be negative.
+    ///
+    /// Without a price, the closing price of that day is used as an estimate.
     pub price: Option<f64>,
+    /// The fees for the whole purchase.
     pub fees: Option<f64>,
 }
 
+/// The changes to a position. See [`AppState::update_position`].
+///
+/// A field that is `None` does not change. This also means that a name or a
+/// ticker cannot be removed this way.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdatePositionRequest {
+    /// The new name.
     pub name: Option<String>,
+    /// The new ticker symbol.
     pub ticker: Option<String>,
+    /// The new asset class. Must not be empty.
     pub asset_class: Option<String>,
+    /// The new amount. See [`CreatePositionRequest::amount`].
     pub amount: Option<f64>,
+    /// The new list of purchases. It replaces the old one.
     pub purchases: Option<Vec<CreatePurchaseRequest>>,
 }
 
+/// A generated Markdown document.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GeneratedDocument {
+    /// The path of the file.
     pub file_path: String,
+    /// The text of the document.
     pub content: String,
+    /// `true` if the file was not written.
     pub dry_run: bool,
 }
 
-/// Serializable view of [`AppConfig`] for GUI/API consumers.
+/// The user's settings for graphical user interfaces.
 ///
-/// The LLM API key is a write-only secret and is never included in this view.
-/// See [`AppConfigDto::llm_api_key`].
+/// This is a copy of [`AppConfig`] that never contains the API key. Use
+/// [`AppConfigDto::apply_to`] to write changes back.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfigDto {
+    /// The version of the config format.
     pub version: u32,
+    /// The base currency for totals, such as `EUR`.
     pub currency: String,
+    /// The color theme.
     pub theme: crate::ThemeMode,
+    /// Whether the user last opened a single file or a workspace.
     pub last_mode: crate::AppMode,
+    /// The portfolio file to open if no other is given.
     pub portfolio_file: Option<String>,
+    /// The workspace directory.
     pub workspace_dir: Option<String>,
+    /// The URL of the language model service.
     pub llm_provider_url: Option<String>,
-    /// Write-only LLM API key. Never returned: [`From<&AppConfig>`] always
-    /// sets this to `None`, so serialization emits `"llmApiKey": null` and
-    /// the secret never appears in API or GUI payloads. Use
-    /// [`Self::has_llm_api_key`] to tell whether a non-empty key is stored.
+    /// A new API key for the language model service.
     ///
-    /// On an incoming update, `null` or a missing `llmApiKey` must not clear
-    /// a stored key — only an explicit non-empty string replaces it. Apply
-    /// updates with [`Self::apply_to`], which implements that rule. The
-    /// explicit clear is [`AppConfig::set_llm_api_key`] with an empty or
-    /// whitespace-only string (stores `None`); `apply_to` forwards such a
-    /// string to that setter. This crate has no config-update HTTP endpoint.
+    /// This field is only for input. It is always `None` when the settings are
+    /// read, so the key never appears in JSON. Use
+    /// [`AppConfigDto::has_llm_api_key`] to find out whether there is one.
+    ///
+    /// `None` keeps the stored key, and an empty string removes it.
     #[serde(default)]
     pub llm_api_key: Option<String>,
-    /// Whether a non-empty LLM API key is configured (`hasLlmApiKey`).
-    ///
-    /// Additive field. `#[serde(default)]` so JSON written before this field
-    /// existed still deserializes; a missing value becomes `false`.
+    /// Whether an API key is stored.
     #[serde(default)]
     pub has_llm_api_key: bool,
+    /// The name of the language model.
     pub llm_model: Option<String>,
 }
 
 impl AppConfigDto {
-    /// Copy this view onto an existing [`AppConfig`].
+    /// Copies the settings to `cfg`.
     ///
-    /// Every field except the API key is replaced. `llm_api_key` of `None`
-    /// (JSON `null`, or a missing field) leaves the stored key unchanged.
-    /// `Some(key)` is forwarded to [`AppConfig::set_llm_api_key`]: a non-empty
-    /// string replaces the stored key; an empty or whitespace-only string
-    /// clears it.
+    /// Every field is replaced except the API key. See
+    /// [`AppConfigDto::llm_api_key`] for how that one is treated.
     pub fn apply_to(&self, cfg: &mut AppConfig) {
         cfg.version = self.version;
         cfg.currency = self.currency.clone();
@@ -978,40 +1223,54 @@ impl From<&AppConfig> for AppConfigDto {
     }
 }
 
-/// Serializable view of [`Policy`] for GUI/API consumers.
-///
-/// Unlike [`Policy`] itself (which serializes as snake_case TOML), this DTO
-/// serializes as camelCase JSON.
+/// A [`Policy`] with JSON fields in camelCase.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyDto {
+    /// The version of the policy format.
     pub version: String,
+    /// The name of the policy.
     pub name: String,
+    /// The currency of all amounts in the policy.
     pub base_currency: String,
+    /// How long the money is meant to stay invested, in years.
     pub time_horizon_years: u32,
+    /// How much risk is acceptable.
     pub risk_profile: RiskProfile,
+    /// Limits that apply in addition to the targets.
     pub constraints: PolicyConstraintsDto,
+    /// The target share of each asset class.
     pub allocations: Vec<AllocationTargetDto>,
 }
 
+/// The limits of a policy. See [`Constraints`]. JSON leaves out limits that are
+/// not set.
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyConstraintsDto {
+    /// The cash reserve in months of expenses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum_cash_months: Option<u32>,
+    /// The smallest cash reserve in the base currency.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum_cash_amount: Option<f64>,
+    /// The largest share of a single position in percent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_position_limit_percent: Option<f64>,
+    /// The largest share of a single asset class in percent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_class_limit_percent: Option<f64>,
 }
 
+/// The target share of one asset class. See [`AllocationTarget`].
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocationTargetDto {
+    /// The name of the asset class.
     pub asset_class: String,
+    /// The target share in percent.
     pub target_percent: f64,
+    /// How far the share may be from the target, in percentage points.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance_percent: Option<f64>,
 }
@@ -1057,16 +1316,31 @@ impl From<&Policy> for PolicyDto {
     }
 }
 
-/// How an API caller names a position: a stable `pos_` id, or the legacy
-/// array index (kept for existing GUI clients).
+/// Identifies a position in a portfolio.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PositionKey {
+    /// The index in the portfolio file. It changes when positions are added or
+    /// deleted.
     Index(usize),
+    /// The stable id, which starts with `pos_`. Prefer this one.
     Id(String),
 }
 
 impl PositionKey {
-    /// Parse a path segment: `pos_…` is an id, digits are an index.
+    /// Parses an id or an index.
+    ///
+    /// Returns `None` if `raw` is neither.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use portfolio_rs::state::PositionKey;
+    ///
+    /// let key = PositionKey::parse("pos_1a2b");
+    /// assert_eq!(key, Some(PositionKey::Id("pos_1a2b".to_string())));
+    /// assert_eq!(PositionKey::parse("3"), Some(PositionKey::Index(3)));
+    /// assert_eq!(PositionKey::parse("house"), None);
+    /// ```
     pub fn parse(raw: &str) -> Option<Self> {
         if raw.starts_with("pos_") {
             Some(Self::Id(raw.to_string()))
@@ -1083,7 +1357,7 @@ impl PositionKey {
     }
 }
 
-/// Reject values of a new or changed position that cannot be used.
+/// Rejects values of a new or changed position that cannot be used.
 ///
 /// A number that is too large would be saved as 0, so it is an error here.
 /// Negative amounts are allowed because a cash account can be overdrawn.
@@ -1115,7 +1389,7 @@ fn check_position_values(
     Ok(())
 }
 
-/// Parse `json` twice: as raw JSON and as positions, in the same order.
+/// Parses `json` twice: as raw JSON and as positions, in the same order.
 ///
 /// Edits are written to the raw JSON. This keeps fields that the app does not
 /// know, such as notes or broker data.
@@ -1126,7 +1400,7 @@ fn parse_for_update(json: &str) -> Result<(Vec<Value>, Vec<PortfolioPosition>)> 
     Ok((raw, positions))
 }
 
-/// Copy the fields that differ between `before` and `after` into `raw`.
+/// Copies the fields that differ between `before` and `after` into `raw`.
 ///
 /// `raw` is the position as it is in the file. `before` and `after` are the
 /// serialized position, before and after the edit.
@@ -1145,7 +1419,7 @@ fn apply_changes(raw: &mut Value, before: &Value, after: &Value) {
     }
 }
 
-/// Return the purchases in `after`, with the unknown fields from `raw` added.
+/// Returns the purchases in `after`, with the unknown fields from `raw` added.
 ///
 /// Purchases have no id, so each one is matched to the purchase it came from.
 /// An identical purchase is the best match. Otherwise it is the one at the
@@ -1182,7 +1456,7 @@ fn merge_purchases(raw: &[Value], before: &[Value], after: &[Value]) -> Value {
     after.iter().zip(sources).map(merge).collect()
 }
 
-/// Add the names that were fetched with `portfolio` to the positions in
+/// Adds the names that were fetched with `portfolio` to the positions in
 /// `json` that have none. Positions are matched by id and ticker.
 /// Text that does not parse stays unchanged.
 fn add_fetched_names(json: &mut String, portfolio: &Portfolio) {
@@ -1207,8 +1481,10 @@ fn add_fetched_names(json: &mut String, portfolio: &Portfolio) {
     *json = format!("{:#}", Value::Array(values));
 }
 
-/// Give positions without an `Id` one, so `pos_` lookups work before the
-/// first save. Unparsable JSON is returned unchanged (the loader reports it).
+/// Gives an id to every position that has none.
+///
+/// Text that does not parse as positions is returned as it is. The line and
+/// column of a parse error then still match the user's file.
 fn with_position_ids(json: String) -> String {
     // Leave text that does not parse as positions exactly as written, so a
     // parse error's line and column still point into the user's file.
@@ -1245,7 +1521,7 @@ fn position_to_dto(id: usize, position: &PortfolioPosition) -> PositionDto {
             .map(|p| PurchaseDto {
                 date: p.date.clone(),
                 quantity: to_f64(p.quantity),
-                // Only a recorded price; estimated (historic close) prices are null.
+                // Only a recorded price. Estimated (historic close) prices are null.
                 price: p.recorded_price().map(to_f64),
                 fees: p.fees.map(to_f64),
             })
@@ -1538,7 +1814,7 @@ mod tests {
             fees: None,
             estimated_price: None,
         });
-        // Balance would count as profit under total-value-minus-invested; the
+        // Balance would count as profit under total-value-minus-invested. The
         // purchase would count as a loss if cash cost basis were included.
         let mut cash = PortfolioPosition::for_test(None, "Cash", 5_000.0, 0.0, PriceStatus::Live);
         cash.purchases.push(Purchase {

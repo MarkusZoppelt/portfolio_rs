@@ -1,4 +1,4 @@
-//! `portfolio_rs mcp`: thin CLI wrapper around [`crate::mcp`].
+//! The `mcp` and `snapshot` commands.
 
 use std::path::{Path, PathBuf};
 
@@ -9,15 +9,15 @@ use crate::config::{AppConfig, AppMode};
 use crate::mcp::snapshots::Upsert;
 use crate::mcp::{record_snapshot, serve_stdio, CacheMode, McpOptions};
 
-/// An argument that `snapshot` does not define, unlike `mcp`.
+/// Returns an argument that only one of the two commands has.
 fn optional<T: Clone + Send + Sync + 'static>(matches: &ArgMatches, name: &str) -> Option<T> {
     matches.try_get_one::<T>(name).ok().flatten().cloned()
 }
 
-/// Options shared by `mcp` and `snapshot`.
+/// Reads the arguments that both commands have.
 fn options(matches: &ArgMatches, cfg: &AppConfig) -> McpOptions {
     let get = |name: &str| matches.get_one::<String>(name).cloned();
-    // Explicit FILE / --workspace win; otherwise the configured portfolio.
+    // Explicit FILE / --workspace win. Otherwise the configured portfolio.
     let (file, workspace) = match (get("FILE"), get("workspace")) {
         (None, None) => match (&cfg.last_mode, &cfg.workspace_dir) {
             (AppMode::Workspace, Some(dir)) if Path::new(dir).join("positions.json").is_file() => {
@@ -53,11 +53,21 @@ fn options(matches: &ArgMatches, cfg: &AppConfig) -> McpOptions {
     }
 }
 
+/// Starts the MCP server on the standard input and output.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio cannot be loaded or the connection fails.
 pub async fn handle_mcp(matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     serve_stdio(options(matches, cfg)).await
 }
 
-/// `portfolio_rs snapshot`: value the portfolio and upsert today's line.
+/// Records the current value of the portfolio.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio cannot be loaded or the snapshot cannot be
+/// written.
 pub async fn handle_snapshot(matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let (path, outcome, complete) = record_snapshot(&options(matches, cfg)).await?;
     match outcome {

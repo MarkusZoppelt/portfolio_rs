@@ -960,7 +960,7 @@ mod stdio {
             .unwrap_or_else(|| panic!("no response {id}"))
     }
 
-    /// Finance item 4: a malformed line gets -32700 (id null), the server
+    /// A malformed line gets -32700 (id null), the server
     /// keeps serving, and the diagnostic goes to stderr only.
     #[test]
     fn malformed_line_gets_parse_error_and_server_keeps_serving() {
@@ -1100,7 +1100,7 @@ async fn docs_document_every_tool_and_resource() {
     client.cancel().await.unwrap();
 }
 
-/// Finance t1b: ids for positions without a stored `Id` must survive a
+/// Ids for positions without a stored `Id` must survive a
 /// restart, stored ids win, and the read-only server never writes the file.
 #[tokio::test]
 async fn position_ids_are_stable_across_server_starts() {
@@ -1145,7 +1145,7 @@ async fn position_ids_are_stable_across_server_starts() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
 }
 
-/// Finance t7 policy: no Commodities target, 25 % single-position limit.
+/// No Commodities target, 25 % single-position limit.
 const POLICY_LOWER: &str = r#"
 version = "1.0"
 name = "Balanced Growth"
@@ -1207,7 +1207,7 @@ fn class<'a>(v: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("class {name} disappeared: {}", v["classes"]))
 }
 
-/// Finance t7 (GSG quote missing): the class must not vanish, nothing is
+/// The class must not vanish, nothing is
 /// judged against the partial total, and every tool says it is incomplete.
 #[tokio::test]
 async fn missing_quote_is_visible_everywhere() {
@@ -1253,11 +1253,11 @@ async fn missing_quote_is_visible_everywhere() {
     let commodities = class(&v, "Commodities");
     assert!(commodities["value"].is_null());
     assert!(commodities["actualPercent"].is_null());
-    // Finance item 1: only the class with the unpriced position is unknown;
+    // Only the class with the unpriced position is unknown;
     // the others are judged on the priced part.
     assert!(["unknown", "untargeted"].contains(&commodities["status"].as_str().unwrap()));
     assert!(commodities["driftPoints"].is_null());
-    // Finance retest B1/B3: no percentages or drift against a partial
+    // No percentages or drift against a partial
     // total, only a possible range.
     let bonds = class(&v, "Bonds");
     assert!(bonds["actualPercent"].is_null());
@@ -1282,7 +1282,7 @@ async fn missing_quote_is_visible_everywhere() {
     client.cancel().await.unwrap();
 }
 
-/// Finance t7 (EURUSD missing): USD positions are unpriced, not 0 and not
+/// USD positions are unpriced, not 0 and not
 /// labelled as EUR; the status is not `connected`.
 #[tokio::test]
 async fn missing_fx_is_visible_everywhere() {
@@ -1297,10 +1297,10 @@ async fn missing_fx_is_visible_everywhere() {
     assert_eq!(v["totalValue"], 50000.0);
     let v = ok(&client, "get_allocation", json!({})).await;
     assert!(class(&v, "Stocks")["value"].is_null());
-    // Finance item 1: drift on the priced part; only classes holding an
+    // Drift on the priced part; only classes holding an
     // unpriced position are unknown.
     assert_eq!(class(&v, "Stocks")["status"], "unknown");
-    // Finance retest B1: Cash is 100% of the priced part, but the unpriced
+    // Cash is 100% of the priced part, but the unpriced
     // USD positions could be worth anything: no breach, no amountToTarget.
     let cash = class(&v, "Cash");
     assert_eq!(cash["status"], "unknown");
@@ -1336,7 +1336,7 @@ async fn complete_data_says_so() {
     client.cancel().await.unwrap();
 }
 
-/// Finance item 3: get_context shows unpriced values as null, real quote
+/// `get_context` shows unpriced values as null, real quote
 /// currencies, no false cash flag when incomplete, and MCP follow-ups.
 #[tokio::test]
 async fn get_context_is_honest_about_partial_data() {
@@ -1409,7 +1409,7 @@ fn position<'a>(v: &'a Value, ticker: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no {ticker}"))
 }
 
-/// Finance item 5: cost basis is never a USD amount labelled as base
+/// Cost basis is never a USD amount labelled as base
 /// currency, a missing quote raises no false missing_cost_basis, and the
 /// current-FX conversion is flagged once, in get_positions and get_context.
 #[tokio::test]
@@ -1473,7 +1473,7 @@ async fn cost_basis_is_never_unconverted_and_current_fx_is_flagged() {
     client.cancel().await.unwrap();
 }
 
-/// Finance item 6: the single-position limit agrees across CLI `review`,
+/// The single-position limit agrees across CLI `review`,
 /// get_context riskFlags and check_policy. Cash is excluded everywhere.
 /// Example weights: Cash 51.4 %, BTC 22.2 %, SPY 20.6 %; limit 21 %.
 #[tokio::test]
@@ -1553,7 +1553,7 @@ async fn single_position_limit_agrees_everywhere_and_excludes_cash() {
     assert!(!single[0]["message"].as_str().unwrap().contains("Cash"));
 }
 
-/// Finance item 7: `breaches` holds only critical findings, deduplicated;
+/// `breaches` holds only critical findings, deduplicated;
 /// warning-severity findings are in the top-level `warnings`; without a
 /// policy every held class, Cash included, is untargeted.
 #[tokio::test]
@@ -1733,7 +1733,7 @@ async fn get_positions_portfolio_totals_currency_and_price_as_of() {
     client.cancel().await.unwrap();
 
     // One market position without a quote: sums over the priced positions,
-    // flagged partial (Finance item 1).
+    // flagged partial.
     let (_tmp, client) = connect_partial("quotes_no_gsg.json").await;
     let v = ok(&client, "get_positions", json!({})).await;
     assert_eq!(v["pnlPartial"], true);
@@ -1825,7 +1825,7 @@ async fn last_known_price_cache_fills_and_falls_back() {
 
     // Offline: every price from the cache; SPY's asOf is older than the
     // default 7 days, so it does not count. A cached price is informational,
-    // not stale by itself (Answer 3: stale is age-based).
+    // not stale by itself (staleness depends on age).
     let client = connect(ws(AnyProvider::Offline, CacheMode::Auto, None)).await;
     let v = ok(&client, "get_positions", json!({})).await;
     let tlt = by_ticker(&v["positions"], "TLT");
@@ -1861,7 +1861,7 @@ async fn last_known_price_cache_fills_and_falls_back() {
         .filter(|p| p["kind"] == "market")
         .count();
     // Only positions with an old asOf (SPY) are stale; fresh cached prices
-    // without a provider asOf are not (Answer 3).
+    // without a provider asOf are not.
     let stale = v["stalePositions"].as_array().unwrap().len();
     assert!(stale >= 1 && stale < market, "{}", v["stalePositions"]);
     let ctx = ok(&client, "get_context", json!({"format": "json"})).await;
@@ -1904,7 +1904,7 @@ async fn network_status_is_shared_across_tools() {
         assert!(md.contains(&format!("Network Status: {}", out[0])), "{md}");
         out
     }
-    // Under a quote fixture the status is always "fixture" (Finance item 6).
+    // Under a quote fixture the status is always "fixture".
     let (_t, client) = connect_partial("quotes_no_fx.json").await;
     assert_eq!(statuses(&client).await, vec!["fixture"; 6]);
     let (_t, client) = connect_partial("quotes_no_gsg.json").await;
@@ -2003,7 +2003,7 @@ async fn context_json_is_rounded_to_two_decimals() {
                 saw_fraction |= w.fract() != 0.0;
             }
         }
-        // Partial data has no weights at all (retest B3).
+        // Partial data has no weights at all.
         assert_eq!(
             saw_fraction, complete,
             "fractional weights only when complete"
@@ -2072,7 +2072,7 @@ async fn opening_deposit_is_dated_and_filterable() {
     assert_eq!(v["transactions"][0]["dateSource"], "file_mtime");
 }
 
-/// Item 10 / retest A3: `complete` describes current values only; missing
+/// `complete` describes current values only; missing
 /// historic FX is counted in fxHistoricMissing and warned about.
 #[tokio::test]
 async fn transactions_complete_reflects_current_values_only() {
@@ -2129,7 +2129,7 @@ async fn no_fx_keeps_native_price() {
     assert!(md.contains("500.00 USD"), "{md}");
 }
 
-/// Finance item 3: an incomplete context nulls the cash weights and shares
+/// An incomplete context nulls the cash weights and shares
 /// derived from the partial total, and leads with an incomplete banner.
 #[tokio::test]
 async fn incomplete_context_nulls_cash_weights_and_has_banner() {
@@ -2171,7 +2171,7 @@ async fn incomplete_context_nulls_cash_weights_and_has_banner() {
     assert!(md.contains("- Cash: ") && md.contains("(n/a)"), "{md}");
 }
 
-/// Finance retest B3: with partial data no tool derives a weight or class
+/// With partial data no tool derives a weight or class
 /// share from the incomplete total (cash or not).
 #[tokio::test]
 async fn partial_data_has_no_weights_anywhere() {
@@ -2201,7 +2201,7 @@ async fn partial_data_has_no_weights_anywhere() {
     }
 }
 
-/// Finance item 8 / retest A6: `counts`, `breaches` and `policyStatus` come
+/// `counts`, `breaches` and `policyStatus` come
 /// from the policy findings only; data-quality items never change them and
 /// appear only in the top-level `warnings` (fixture and partial data, every
 /// minSeverity).
@@ -2265,7 +2265,7 @@ async fn check_policy_counts_match_lists() {
     }
 }
 
-/// Finance retest A6: data-quality warnings alone leave policyStatus ok.
+/// Data-quality warnings alone leave policyStatus ok.
 #[tokio::test]
 async fn data_quality_does_not_drive_policy_status() {
     let (_t, client) = connect_partial("quotes_no_gsg.json").await;
@@ -2287,12 +2287,12 @@ async fn data_quality_does_not_drive_policy_status() {
     client.cancel().await.unwrap();
 }
 
-/// Finance retest B4: cached prices are complete but `stale`: a
+/// Cached prices are complete but `stale`: a
 /// stale_prices finding, dataStatus stale, and a marker in context.md.
 #[tokio::test]
 async fn stale_cache_prices_drive_data_status() {
     let (_tmp, data, policy) = seeded_cache("quotes_example.json").await;
-    // Answer 3: a fresh cached price is informational only.
+    // A fresh cached price is informational only.
     let client = connect(McpOptions {
         file: Some(data.clone()),
         policy: Some(policy.clone()),
@@ -2336,7 +2336,7 @@ async fn stale_cache_prices_drive_data_status() {
     client.cancel().await.unwrap();
 }
 
-/// Finance retest L5: copy example_data.json into a temp dir and fill its
+/// Copy example_data.json into a temp dir and fill its
 /// quote cache from a fixture (CacheMode::On forces the cache for fixtures).
 /// Returns the temp dir, the data file and a policy file.
 async fn seeded_cache(seed_fixture: &str) -> (TempDir, String, String) {
@@ -2358,7 +2358,7 @@ async fn seeded_cache(seed_fixture: &str) -> (TempDir, String, String) {
     (tmp, data, policy.to_string_lossy().into_owned())
 }
 
-/// Finance retest L2: a position whose native price is shown but whose FX
+/// A position whose native price is shown but whose FX
 /// rate is missing or expired reports where that price came from: the
 /// fixture (not stale) or the cache (stale), never `none`.
 #[tokio::test]
@@ -2391,7 +2391,7 @@ async fn price_shown_without_fx_reports_its_source() {
     assert_eq!(tlt["priceStatus"], "fx_unavailable", "{tlt}");
     assert_eq!(tlt["price"], 90.0, "{tlt}");
     assert_eq!(tlt["priceSource"], "cache", "{tlt}");
-    // Answer 3: a fresh cached price is informational, not stale.
+    // A fresh cached price is informational, not stale.
     assert_eq!(tlt["isStale"], false, "{tlt}");
     let ctx = ok(&client, "get_context", json!({"format": "json"})).await;
     let row = ctx["context"]["positions"]
@@ -2405,7 +2405,7 @@ async fn price_shown_without_fx_reports_its_source() {
     client.cancel().await.unwrap();
 }
 
-/// Finance repro t21 (fake data): BTC is ~86% of the portfolio and only the
+/// BTC is ~86% of the portfolio and only the
 /// small GSG position is unpriced.
 const BIG_POSITIONS: &str = r#"[
  {"Amount": 10, "AssetClass": "Crypto", "Name": "Bitcoin", "Purchases": [{"Date": "2025/05/28", "Quantity": 10}], "Ticker": "BTC-USD"},
@@ -2467,7 +2467,7 @@ fn finding<'a>(v: &'a Value, list: &str, code: &str, class: &str) -> Option<&'a 
         .find(|f| f["code"] == code && f["assetClass"] == class)
 }
 
-/// Finance N1/N3: an unpriced position with no currency anywhere is sized at
+/// An unpriced position with no currency anywhere is sized at
 /// cost basis in the base currency (flagged), so a tiny unpriced GSG cannot
 /// hide BTC's certain breaches.
 #[tokio::test]
@@ -2492,7 +2492,7 @@ async fn tiny_unpriced_position_keeps_certain_breaches_critical() {
         let f = finding(&v, "breaches", code, class).unwrap_or_else(|| panic!("{code}: {v}"));
         assert_eq!(f["severity"], "critical", "{f}");
     }
-    // N4: GSG is far below 0.5% of the total, so no possible_breach at all.
+    // GSG is far below 0.5% of the total, so no possible_breach at all.
     assert!(
         !codes(&v["findings"]).contains(&"possible_breach".to_string()),
         "{v}"
@@ -2502,7 +2502,7 @@ async fn tiny_unpriced_position_keeps_certain_breaches_critical() {
     client.cancel().await.unwrap();
 }
 
-/// Finance N3: a recorded `Currency` converts the cost basis.
+/// A recorded `Currency` converts the cost basis.
 #[tokio::test]
 async fn recorded_currency_converts_cost_basis_of_unpriced_position() {
     let (_tmp, data, policy) = big_files(r#", "Currency": "USD""#);
@@ -2518,7 +2518,7 @@ async fn recorded_currency_converts_cost_basis_of_unpriced_position() {
     client.cancel().await.unwrap();
 }
 
-/// Finance retest N4: when only unpriced positions need an FX pair, the
+/// When only unpriced positions need an FX pair, the
 /// cost-basis share still converts at the current FX rate (flagged).
 #[tokio::test]
 async fn cost_basis_share_falls_back_to_current_fx() {
@@ -2546,7 +2546,7 @@ async fn cost_basis_share_falls_back_to_current_fx() {
     client.cancel().await.unwrap();
 }
 
-/// Finance N4: with the materiality threshold off, possible breaches appear,
+/// With the materiality threshold off, possible breaches appear,
 /// at most one per class and limit, with the priced-only percent.
 #[tokio::test]
 async fn possible_breaches_are_one_per_class_and_limit() {
@@ -2581,7 +2581,7 @@ async fn possible_breaches_are_one_per_class_and_limit() {
     client.cancel().await.unwrap();
 }
 
-/// Finance A1/A2: an expired cache entry only estimates the excluded share;
+/// An expired cache entry only estimates the excluded share;
 /// a 0.01% GSG must not cap BTC's 86% concentration at warning.
 #[tokio::test]
 async fn expired_cache_estimate_is_no_bound_and_tiny_share_keeps_critical() {
@@ -2638,7 +2638,7 @@ fn low_btc_files(currency: &str) -> (TempDir, String, String) {
     (tmp, data, policy)
 }
 
-/// Finance A1 (t21 L1): a cost basis far below the market value is no
+/// A cost basis far below the market value is no
 /// bound. With a material estimated share the unpriced BTC is [0, inf):
 /// only certain breaches are critical, the rest is one possible_breach per
 /// class and limit.
@@ -2683,8 +2683,8 @@ async fn cost_basis_is_no_bound_for_a_material_unpriced_position() {
     client.cancel().await.unwrap();
 }
 
-/// Finance L2 (t24): a crypto cost-basis estimate is never immaterial, however
-/// small: BTC falls through to rule (c). Only the true breaches (Stocks and
+/// A crypto cost-basis estimate is never immaterial, however
+/// small: BTC keeps its unlimited range. Only the true breaches (Stocks and
 /// Bonds below their bands) are critical; the rest is possible_breach.
 #[tokio::test]
 async fn crypto_cost_basis_is_never_immaterial() {
@@ -2732,7 +2732,7 @@ async fn crypto_cost_basis_is_never_immaterial() {
     client.cancel().await.unwrap();
 }
 
-/// Finance L2 (t25 OK-nogsg): a commodities cost-basis estimate of 0.08% ×
+/// A commodities cost-basis estimate of 0.08% ×
 /// the default 3× factor = 0.24% stays immaterial, and the note names the
 /// factor. With the factor configured to `never` it becomes material.
 const OK_POSITIONS: &str = r#"[{"Amount": 0.45, "AssetClass": "Crypto", "Name": "Bitcoin", "Purchases": [{"Date": "2025/05/28", "Quantity": 0.45}], "Ticker": "BTC-USD"}, {"Amount": 50000, "AssetClass": "Cash", "Name": "Cash", "Purchases": [{"Date": "2025/07/10", "Quantity": 50000}]}, {"Amount": 50, "AssetClass": "Stocks", "Name": "Stocks", "Purchases": [{"Date": "2025/04/15", "Quantity": 37}, {"Date": "2025/07/03", "Quantity": 13}], "Ticker": "SPY"}, {"Amount": 55, "AssetClass": "Bonds", "Name": "Bonds", "Purchases": [{"Date": "2025/05/10", "Quantity": 55}], "Ticker": "TLT"}, {"Amount": 10, "AssetClass": "Gold", "Name": "Gold", "Purchases": [{"Date": "2025/06/18", "Quantity": 10.0}], "Ticker": "GLD"}, {"Amount": 3, "AssetClass": "Commodities", "Name": "Diversified Commodities", "Purchases": [{"Date": "2025/03/22", "Quantity": 3.0}], "Ticker": "GSG"}]"#;
@@ -2813,7 +2813,7 @@ async fn commodity_cost_basis_uses_its_gain_factor() {
     client.cancel().await.unwrap();
 }
 
-/// Finance N5 and gaps: get_positions and get_context list positions in the
+/// `get_positions` and `get_context` list positions in the
 /// same order on partial data; list_portfolios carries dataStatus.
 #[tokio::test]
 async fn partial_data_order_matches_and_list_portfolios_has_data_status() {
@@ -2838,7 +2838,7 @@ async fn partial_data_order_matches_and_list_portfolios_has_data_status() {
     client.cancel().await.unwrap();
 }
 
-/// Finance L4: untargetedClasses lists classes in `classes` order.
+/// `untargetedClasses` lists classes in `classes` order.
 fn assert_untargeted_in_class_order(v: &Value) {
     let untargeted: Vec<&Value> = v["untargetedClasses"].as_array().unwrap().iter().collect();
     let in_order: Vec<&Value> = v["classes"]
@@ -2863,7 +2863,7 @@ fn fixture_without(symbols: &[&str]) -> AnyProvider {
     ))
 }
 
-/// Finance retest B1/B2/A4/A5: with only BTC unpriced (its cached price is
+/// With only BTC unpriced (its cached price is
 /// past the max age), the excluded share comes from the last cached price,
 /// statuses hold for the whole possible range and no amountToTarget is given.
 #[tokio::test]
@@ -2914,7 +2914,7 @@ async fn partial_allocation_uses_last_price_and_certain_breaches_only() {
             assert_eq!(b["detail"]["basis"], "partial", "{b}");
         }
     }
-    // Answer 1: checks_incomplete is data quality (top-level warnings only).
+    // `checks_incomplete` is data quality (top-level warnings only).
     assert!(!codes(&v["findings"]).contains(&"checks_incomplete".to_string()));
     let inc = v["warnings"]
         .as_array()
@@ -2927,7 +2927,7 @@ async fn partial_allocation_uses_last_price_and_certain_breaches_only() {
     client.cancel().await.unwrap();
 }
 
-// ---- Phase 2: snapshots and get_performance (fake data only) ----
+// ---- Snapshots and get_performance (fake data only) ----
 
 fn day(offset: i64) -> String {
     (chrono::Local::now().date_naive() + chrono::Duration::days(offset))
@@ -3105,7 +3105,7 @@ async fn seed_history(dir: &Path, offsets: &[i64]) -> (PathBuf, Value) {
     (path, today)
 }
 
-/// Finance B1: the start snapshot has a maximum age per period; a past end
+/// The start snapshot has a maximum age per period; a past end
 /// must lie inside the window; a "day" spanning more days gets a note.
 #[tokio::test]
 async fn performance_start_point_has_a_maximum_age() {
@@ -3157,7 +3157,7 @@ async fn performance_start_point_has_a_maximum_age() {
     client.cancel().await.unwrap();
 }
 
-/// Finance B2 (run6 S1): a position removed from the data file without a
+/// A position removed from the data file without a
 /// sell entry is an unknown external flow, not a loss; figures are partial.
 #[tokio::test]
 async fn vanished_position_is_a_flow_not_a_loss() {
@@ -3187,7 +3187,7 @@ async fn vanished_position_is_a_flow_not_a_loss() {
     client.cancel().await.unwrap();
 }
 
-/// Finance B5: strict dates; skipped lines warn; Modified Dietz is flagged.
+/// Strict dates; skipped lines warn; Modified Dietz is flagged.
 #[tokio::test]
 async fn performance_dates_are_strict_and_fallbacks_warn() {
     let tmp = TempDir::new().unwrap();
@@ -3224,7 +3224,7 @@ async fn performance_dates_are_strict_and_fallbacks_warn() {
     client.cancel().await.unwrap();
 }
 
-/// Finance B7: a baseCurrency change between snapshots warns and is partial.
+/// A baseCurrency change between snapshots warns and is partial.
 #[tokio::test]
 async fn base_currency_change_makes_performance_partial() {
     let tmp = TempDir::new().unwrap();
@@ -3247,7 +3247,7 @@ async fn base_currency_change_makes_performance_partial() {
     client.cancel().await.unwrap();
 }
 
-/// Finance B3 (run6 S3): a position missing from the start snapshot whose
+/// A position missing from the start snapshot whose
 /// only buy predates the window is an unknown flow, not a gain.
 #[tokio::test]
 async fn late_recorded_position_is_a_flow_not_a_gain() {
@@ -3289,7 +3289,7 @@ async fn late_recorded_position_is_a_flow_not_a_gain() {
     client.cancel().await.unwrap();
 }
 
-/// Finance B8 (run6 S4): snapshots record their own flows, and a purchase
+/// Snapshots record their own flows, and a purchase
 /// list edited afterwards is flagged instead of silently moving the figures.
 #[tokio::test]
 async fn edited_ledger_contradicting_snapshots_warns() {
@@ -3340,7 +3340,7 @@ async fn edited_ledger_contradicting_snapshots_warns() {
     client.cancel().await.unwrap();
 }
 
-/// Finance LOW: a snapshot's cash quantity is the balance (`Amount`).
+/// A snapshot's cash quantity is the balance (`Amount`).
 #[tokio::test]
 async fn snapshot_cash_quantity_is_the_balance() {
     let tmp = TempDir::new().unwrap();
@@ -3360,14 +3360,14 @@ async fn snapshot_cash_quantity_is_the_balance() {
     }
 }
 
-/// Finance N1: a sell without a price is valued at the historic close like a
+/// A sell without a price is valued at the historic close like a
 /// buy, with a performance_approximate note and no spurious ledger_changed.
 #[tokio::test]
 async fn sell_without_price_uses_historic_close() {
     priceless_tx_uses_historic_close(0.4, -0.05, "sell").await;
 }
 
-/// Finance S6: a ticker add-on buy without a price is valued the same way.
+/// A ticker add-on buy without a price is valued the same way.
 #[tokio::test]
 async fn ticker_add_on_buy_without_price_uses_historic_close() {
     priceless_tx_uses_historic_close(0.5, 0.05, "buy").await;
@@ -3678,7 +3678,7 @@ async fn manual_add_on_without_price_does_not_null_performance() {
     client.cancel().await.unwrap();
 }
 
-/// Finance N2/N3: implausible snapshot lines (a negative valueBase, a
+/// Implausible snapshot lines (a negative valueBase, a
 /// totalBase that is not the sum of the positions) are skipped, and every
 /// skipped line names its real reason.
 #[tokio::test]

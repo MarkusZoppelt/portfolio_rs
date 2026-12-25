@@ -1,33 +1,43 @@
-//! Period performance from snapshots (spec §6.4, phase 2).
+//! Explains how the value of a portfolio changed between two snapshots.
 //!
-//! `change = netContributions + marketEffect + incomeEffect + manualRevaluation`
-//! holds exactly (up to rounding). Per position between two valuations:
-//! - market: flows are buys minus sells dated in the interval (purchases
-//!   ledger); the rest of the change is market effect (price + FX);
-//! - cash: the whole balance change is a contribution (no cash ledger yet,
-//!   so interest and dividends paid to cash count as contributions);
-//! - manual: purchases dated in the interval are contributions, the rest is
-//!   manual revaluation.
+//! The change of each position is split into money that was added or taken out,
+//! and gains or losses. How this works depends on the kind of the position:
+//!
+//! - Market positions: Purchases and sales are contributions. The rest is the
+//!   effect of prices and exchange rates.
+//! - Cash: The whole change is a contribution. This includes interest and
+//!   dividends, because there are no records of them.
+//! - Manual positions: Purchases and sales are contributions. The rest is a new
+//!   valuation by the user.
 
 use super::dto::{Transaction, TxType};
 use super::snapshots::{round2, Snapshot, SnapshotPosition};
 use chrono::NaiveDate;
 use std::collections::{BTreeMap, HashMap};
 
+/// The parts of a change in value. All amounts are in the base currency.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Effects {
+    /// The value at the start.
     pub start_value: f64,
+    /// The value at the end.
     pub end_value: f64,
+    /// Money that was added minus money that was taken out.
     pub net_contributions: f64,
+    /// The change caused by prices and exchange rates.
     pub market_effect: f64,
+    /// The change of values that the user sets by hand.
     pub manual_revaluation: f64,
-    /// Part of `net_contributions` moved between tracked positions (a buy
-    /// paid from tracked cash, a sell into it); sums to 0 over the portfolio.
+    /// The part of `net_contributions` that was moved between positions.
+    ///
+    /// An example is cash that was used for a purchase. The sum over all
+    /// positions is 0.
     pub internal_transfers: f64,
-    /// Part of `net_contributions` that entered or left the portfolio.
+    /// The part of `net_contributions` that entered or left the portfolio.
     pub external_flows: f64,
-    /// Part of `net_contributions` from positions that appeared or vanished
-    /// without a transaction: external, of unknown origin.
+    /// The part of `net_contributions` without a matching transaction.
+    ///
+    /// An example is a position that disappeared without a sale.
     pub external_unknown: f64,
 }
 
@@ -42,13 +52,14 @@ impl Effects {
         self.external_flows += o.external_flows;
         self.external_unknown += o.external_unknown;
     }
+    /// Returns the value at the end minus the value at the start.
     pub fn change(&self) -> f64 {
         self.end_value - self.start_value
     }
 }
 
-/// Signed base-currency flow of a transaction (buy/deposit +, sell/withdrawal −).
-/// Foreign amounts use `fx` (base per unit); `None` when unknown.
+/// Returns 1 for money that goes into a position and -1 for money that comes
+/// out.
 fn flow_sign(tx: &Transaction) -> f64 {
     match tx.tx_type {
         TxType::Buy | TxType::Deposit => 1.0,
@@ -56,6 +67,11 @@ fn flow_sign(tx: &Transaction) -> f64 {
     }
 }
 
+/// Returns the amount of a transaction in the base currency, negative for a sale
+/// or withdrawal.
+///
+/// `fx` is the exchange rate for foreign amounts. Returns `None` if the amount
+/// is not known.
 fn tx_flow(tx: &Transaction, fx: Option<f64>) -> Option<f64> {
     let amount = match tx.amount_base {
         Some(a) => a,
@@ -64,10 +80,10 @@ fn tx_flow(tx: &Transaction, fx: Option<f64>) -> Option<f64> {
     Some(flow_sign(tx) * amount)
 }
 
-/// The transactions of each position, in ledger order.
+/// The transactions of each position, in their original order.
 ///
 /// A performance report looks up every position for every snapshot. The index
-/// avoids going through the whole ledger each time.
+/// avoids going through all transactions each time.
 pub(super) struct TransactionIndex<'a>(HashMap<&'a str, Vec<&'a Transaction>>);
 
 impl<'a> TransactionIndex<'a> {
@@ -83,18 +99,19 @@ impl<'a> TransactionIndex<'a> {
         self.0.get(id).map_or(&[], Vec::as_slice)
     }
 
-    /// Transactions of position `id` that are dated after `after`, up to and
-    /// including `upto`.
+    /// Returns the transactions of position `id` that are dated after `after`,
+    /// up to and including `upto`.
     fn for_position_between(&self, id: &str, after: &str, upto: &str) -> Vec<&'a Transaction> {
         let txs = self.for_position(id).iter().copied();
         txs.filter(|t| in_interval(t, after, upto)).collect()
     }
 
-    /// Net amount that went into position `id` up to and including `date`.
+    /// Returns the net amount that went into position `id` up to and including
+    /// `date`.
     ///
     /// Each snapshot stores this value as `ledgerBase`, which later shows
-    /// whether the purchases were edited (Finance B8). Returns `None` when an
-    /// amount is unknown.
+    /// whether the purchases were edited. Returns `None` when an amount is
+    /// unknown.
     pub(super) fn ledger_to_date(&self, id: &str, date: &str, fx: Option<f64>) -> Option<f64> {
         let mut sum = 0.0;
         for tx in self.for_position(id) {
@@ -122,9 +139,11 @@ fn pair_positions<'a>(start: &'a Snapshot, end: &'a Snapshot) -> PositionPairs<'
     out
 }
 
-/// Positions whose recorded `ledgerBase` in any of `points` differs from
-/// what today's purchase list gives for that date (an edited or rewritten
-/// ledger, Finance B8 S4/S6). Snapshots without the field are not checked.
+/// Returns the snapshots that no longer match the recorded purchases.
+///
+/// This happens if the user edits a purchase that is older than the snapshot.
+/// Each result is the date of the snapshot and the id of the position. Old
+/// snapshots that did not store the amount are not checked.
 pub fn ledger_mismatches(points: &[&Snapshot], txs: &[Transaction]) -> Vec<(String, String)> {
     let txs = TransactionIndex::new(txs);
     let mut out = Vec::new();
@@ -146,10 +165,11 @@ fn in_interval(tx: &Transaction, after: &str, upto: &str) -> bool {
     tx.date.as_deref().is_some_and(|d| d > after && d <= upto)
 }
 
-/// Per-position effects between two complete valuations. `None` when a value
-/// or a non-manual flow amount is unknown. A manual position with a missing
-/// price is estimated or booked as an unknown external flow, never `None`.
-/// Keys: position id → (assetClass, effects).
+/// Explains the change of each position between two snapshots.
+///
+/// The result maps the id of each position to its asset class and the parts of
+/// its change. Returns `None` if the value of a position, or the amount of a
+/// transaction of a market position, is not known.
 pub fn position_effects(
     start: &Snapshot,
     end: &Snapshot,
@@ -211,9 +231,10 @@ fn position_effects_indexed(
     Some(out)
 }
 
-/// Dated non-synthesized cash deposits (+) and withdrawals (−) in
-/// `(after, upto]`. `None` when there is no such transaction (a missing
-/// `amount_base` is skipped, but the transaction still counts as present).
+/// Returns the recorded deposits minus withdrawals after `after`, up to and
+/// including `upto`.
+///
+/// Returns `None` if there are none.
 fn dated_cash_deposits(
     txs: &TransactionIndex,
     cash_ids: &[String],
@@ -237,10 +258,12 @@ fn dated_cash_deposits(
     any.then_some(sum)
 }
 
-/// Manual add-on without a price. Estimate `quantity * unit` (start snapshot
-/// unit value, else `manual_unit_value`) only when end quantity equals start
-/// plus the signed transactions. Otherwise book the value change as an
-/// unknown external flow. Never fails the period.
+/// Splits the change of a manual position into contributions and a new
+/// valuation.
+///
+/// A purchase without a price is estimated from the value per unit at the
+/// start. This is only possible if the quantities of both snapshots match the
+/// transactions. Otherwise the change counts as an unknown contribution.
 fn book_manual(
     eff: &mut Effects,
     s: Option<&SnapshotPosition>,
@@ -301,10 +324,10 @@ fn book_manual(
     }
 }
 
-/// Net security flows matched against tracked cash. `deposits` is the step's
-/// dated cash deposits minus withdrawals (`None`: no such transaction).
-/// Unknown flows already sit in `external_unknown` and are not touched.
-/// Each position keeps `internal + external + unknown == net_contributions`.
+/// Finds out which contributions were paid from cash in the same portfolio.
+///
+/// `deposits` is the result of [`dated_cash_deposits`]. The sum of all parts of
+/// `net_contributions` does not change.
 fn split_internal(
     out: &mut BTreeMap<String, (String, Effects)>,
     cash_ids: &[String],
@@ -379,11 +402,14 @@ fn split_internal(
     }
 }
 
-/// Re-split internal and external flows on each snapshot step and sum them.
-/// A deposit on one day and a buy from cash on a later day then match, which
-/// a single split over the whole span cannot see. No-op when there is only
-/// one step, or when a step cannot be valued (the overall split is kept).
-/// `net_contributions` is unchanged: any residual lands in `external_unknown`.
+/// Repeats the split into internal and external contributions for each pair of
+/// consecutive snapshots, and adds up the results.
+///
+/// This finds a deposit on one day that pays for a purchase on a later day. A
+/// split over the whole period cannot see the connection.
+///
+/// `net_contributions` does not change. Nothing happens if there are fewer than
+/// three snapshots or the value of a position in between is not known.
 pub fn split_stepwise(
     effects: &mut BTreeMap<String, (String, Effects)>,
     points: &[Snapshot],
@@ -420,10 +446,11 @@ fn has_tx_in(txs: &[Transaction], id: &str, start: &Snapshot, end: &Snapshot) ->
         .any(|t| t.position_id == id && in_interval(t, &start.date, &end.date))
 }
 
-/// Non-cash positions held at the end (non-zero value) that are not in the
-/// start snapshot and have no transaction dated in the interval (Finance B3,
-/// S3: a buy recorded late, dated before the start). Flows follow the
-/// transaction dates, so their value is an unknown external flow, not a gain.
+/// Returns the ids of positions that exist only at the end and have no purchase
+/// in between.
+///
+/// The user probably recorded an old purchase late. The value of such a
+/// position is an unknown contribution and not a gain. Cash is not included.
 pub fn appeared(start: &Snapshot, end: &Snapshot, txs: &[Transaction]) -> Vec<String> {
     end.positions
         .iter()
@@ -439,9 +466,11 @@ pub fn appeared(start: &Snapshot, end: &Snapshot, txs: &[Transaction]) -> Vec<St
         .collect()
 }
 
-/// Non-cash positions held at the start (non-zero value) that are gone at
-/// the end with no transaction in the interval: removed from the data file
-/// without a sell entry. Their value is booked as an unknown external flow.
+/// Returns the ids of positions that exist only at the start and have no sale in
+/// between.
+///
+/// The user probably removed them from the file. The value of such a position
+/// is an unknown contribution and not a loss. Cash is not included.
 pub fn vanished(start: &Snapshot, end: &Snapshot, txs: &[Transaction]) -> Vec<String> {
     start
         .positions
@@ -453,6 +482,7 @@ pub fn vanished(start: &Snapshot, end: &Snapshot, txs: &[Transaction]) -> Vec<St
         .collect()
 }
 
+/// Adds up the effects of all positions.
 pub fn total(effects: &BTreeMap<String, (String, Effects)>) -> Effects {
     let mut t = Effects::default();
     for (_, e) in effects.values() {
@@ -461,6 +491,7 @@ pub fn total(effects: &BTreeMap<String, (String, Effects)>) -> Effects {
     t
 }
 
+/// Adds up the effects of all positions in each asset class.
 pub fn group_by_class(effects: &BTreeMap<String, (String, Effects)>) -> BTreeMap<String, Effects> {
     let mut out: BTreeMap<String, Effects> = BTreeMap::new();
     for (class, e) in effects.values() {
@@ -475,11 +506,17 @@ fn days(a: &str, b: &str) -> Option<i64> {
     Some((b - a).num_days())
 }
 
-/// Time-weighted return in percent over `points` (sorted, first = start,
-/// last = end). Daily-chained when every gap is one day ("daily_twr"),
-/// otherwise Modified Dietz over the whole span with each interval's
-/// flows dated at the interval end ("modified_dietz"). `None` when a
-/// denominator is zero or a value is unknown.
+/// Calculates the time-weighted return in percent.
+///
+/// This return does not depend on when money was added or taken out. `points`
+/// are the snapshots, sorted by date.
+///
+/// The second value is the method. With a snapshot for every day, it is
+/// `daily_twr`, which multiplies the returns of all days. Otherwise it is
+/// `modified_dietz`, an approximation that weights each contribution by the
+/// time it was invested.
+///
+/// The return is `None` if a value is not known or the invested amount is zero.
 pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static str) {
     if points.len() < 2 {
         return (None, "modified_dietz");
@@ -518,7 +555,7 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
         let v1 = intervals.last().unwrap().1.end_value;
         let mut flows = 0.0;
         let mut weighted = 0.0;
-        // Weight each buy/sell at its own transaction date; cash changes
+        // Weight each buy/sell at its own transaction date. Cash changes
         // and unknown flows (no dated transaction) at the snapshot that
         // shows them.
         let weight = |date: &str| {
@@ -634,7 +671,7 @@ mod tests {
     /// Finding 4 regression: a cash deposit is a contribution, never return.
     #[test]
     fn buy_from_tracked_cash_is_internal_for_both_classes() {
-        // a: 100 → 200 with a 100 buy; cash 500 → 450: 50 came from cash,
+        // a: 100 → 200 with a 100 buy. Cash 500 → 450: 50 came from cash,
         // 50 from outside.
         let txs = vec![buy("2026-01-02", 100.0)];
         let fx = position_effects(
@@ -691,7 +728,7 @@ mod tests {
         assert!((r.unwrap() - 16.0).abs() < 1e-9, "{r:?}");
     }
 
-    /// Finance LOW: a buy is weighted at its transaction date, the cash
+    /// A buy is weighted at its transaction date, the cash
     /// that paid for it at the snapshot that shows it.
     #[test]
     fn modified_dietz_dates_buys_on_the_transaction_date() {
@@ -961,8 +998,8 @@ mod tests {
         assert_eq!(c["Stocks"].market_effect, 10.0);
     }
 
-    /// Deposit and buy of the same amount leave the cash balance unchanged;
-    /// the cash side of the transfer is split evenly over the cash positions.
+    /// Deposit and buy of the same amount leave the cash balance unchanged.
+    /// The cash side of the transfer is split evenly over the cash positions.
     #[test]
     fn deposit_spent_on_a_buy_with_unchanged_cash_is_matched() {
         let mut s = snap("2026-01-01", 100.0, 50.0);
@@ -1036,8 +1073,8 @@ mod tests {
         );
     }
 
-    /// A cash deposit without a base amount still counts as a dated deposit;
-    /// only the known amounts are summed.
+    /// A cash deposit without a base amount still counts as a dated deposit.
+    /// Only the known amounts are summed.
     #[test]
     fn dated_cash_deposit_without_base_amount_counts_but_adds_nothing() {
         let cash = |date: &str, tx_type, amount_base| Transaction {

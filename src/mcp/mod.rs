@@ -1,11 +1,16 @@
-//! Local stdio MCP (Model Context Protocol) server: `portfolio_rs mcp`.
+//! A local server for AI agents that use the Model Context Protocol (MCP).
 //!
-//! Read-only tools (`get_positions`, `get_allocation`, `check_policy`,
-//! `get_transactions`, `list_portfolios`, `get_context`, and the phase 2
-//! `get_performance` over snapshots written by `portfolio_rs snapshot`) and
-//! resources over [rmcp](https://docs.rs/rmcp). stdout carries only the
-//! JSON-RPC stream; diagnostics go to stderr. Quotes follow
-//! `PORTFOLIO_RS_QUOTES` (`--offline` forces offline unless a fixture is set).
+//! The server gives read-only access to one portfolio. An AI program starts it
+//! with `portfolio_rs mcp` and talks to it over the standard input and output.
+//! `docs/mcp.md` describes the tools and resources.
+//!
+//! # Where to start
+//!
+//! - [`serve_stdio`] runs the server.
+//! - [`record_snapshot`] stores the current value of the portfolio. The
+//!   `get_performance` tool compares these snapshots.
+//! - [`analytics`] and [`performance`] contain the calculations.
+//! - [`dto`] contains the types of all inputs and outputs.
 
 pub mod analytics;
 pub mod dto;
@@ -23,81 +28,98 @@ use eyre::{bail, Result, WrapErr};
 use rmcp::ServiceExt;
 use std::path::{Path, PathBuf};
 
-/// How the served portfolio is selected.
+/// Selects the portfolio and changes how the server works.
+///
+/// Set either `file` or `workspace`. If both are set, `workspace` is used.
 #[derive(Debug, Clone, Default)]
 pub struct McpOptions {
-    /// Id clients use in `portfolioId` and resource URIs. Default `main`.
+    /// The id of the portfolio in tool calls and resource addresses. The
+    /// default is `main`.
     pub portfolio_id: Option<String>,
-    /// Positions file (plaintext or `.gpg`).
+    /// The portfolio file, which may be encrypted.
     pub file: Option<String>,
-    /// Workspace directory (positions.json + portfolio/policy.toml).
+    /// The workspace directory.
     pub workspace: Option<String>,
-    /// Policy file for file mode.
+    /// The policy file. Only used together with `file`.
     pub policy: Option<String>,
-    /// Force offline quotes (a configured fixture still applies).
+    /// Do not load any prices from the network. A fixture still works.
     pub offline: bool,
-    /// Base currency.
+    /// The base currency.
     pub currency: String,
-    /// Explicit quote provider (tests, embedders). Overrides `offline` and
-    /// `PORTFOLIO_RS_QUOTES` when set.
+    /// The quote source. If set, `offline` and the environment variable
+    /// [`QUOTES_ENV`](crate::services::quotes::QUOTES_ENV) have no effect.
     pub quotes: Option<AnyProvider>,
-    /// Last-known-price cache next to the data file.
+    /// Whether to use the cache of last known prices.
     pub cache: CacheMode,
-    /// Max age of cached prices in days (default 7).
+    /// How many days a cached price can replace a current one. The default is
+    /// 7.
     pub cache_max_age_days: Option<i64>,
-    /// Prices older than this many days are stale (default 3).
+    /// The number of days after which a price is stale. The default is 3.
     pub stale_after_days: Option<i64>,
-    /// Drop possible_breach findings when the excluded positions can be at
-    /// most this percent of the total (default 0.5).
+    /// The share in percent below which positions without a price are ignored
+    /// in policy checks. The default is 0.5.
+    ///
+    /// See [`analytics::PolicyOptions::possible_breach_min_share`].
     pub possible_breach_min_share: Option<f64>,
-    /// Plausible-gain factor overrides for cost-basis estimates (lowercase
-    /// class → factor; `None`: never immaterial). See
-    /// [`analytics::PolicyOptions::gain_factor`].
+    /// How much an asset class may have gained since the purchase. See
+    /// [`analytics::PolicyOptions::gain_factors`].
     pub gain_factors: Vec<(String, Option<f64>)>,
-    /// Snapshot data dir (default: `PORTFOLIO_RS_DATA_DIR`, the workspace's
-    /// `portfolio/history`, else the XDG data dir).
+    /// The directory for snapshots. See [`snapshots::data_dir`] for the
+    /// default.
     pub data_dir: Option<PathBuf>,
 }
 
-/// Whether the server uses the last-known-price cache.
+/// Whether to use the cache of last known prices.
+///
+/// An encrypted portfolio never has a cache, because the cache would reveal its
+/// tickers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CacheMode {
-    /// On for Yahoo and offline quotes, off for fixtures and `.gpg` files.
+    /// Use the cache unless the prices come from a fixture.
     #[default]
     Auto,
-    /// Never read or write the cache (`--no-cache`).
+    /// Never use the cache.
     Off,
-    /// Also for fixtures (tests). Never for `.gpg` files.
+    /// Always use the cache, even with a fixture.
     On,
 }
 
-/// A loaded portfolio and everything the tools need about it.
+/// A loaded portfolio with everything the server needs.
 pub struct ServedPortfolio {
+    /// The id that clients use for the portfolio.
     pub id: String,
+    /// The name of the file or the workspace directory.
     pub label: String,
+    /// Either `simple` or `workspace`.
     pub mode: &'static str,
+    /// The path of the portfolio file.
     pub path: String,
+    /// The workspace directory, if there is one.
     pub workspace_dir: Option<PathBuf>,
+    /// The positions, the policy and the prices.
     pub state: AppState,
-    /// Why the policy could not be loaded, if it could not.
+    /// The reason why the policy could not be loaded.
     pub policy_error: Option<String>,
-    /// Whether quotes may come from the network (false with --offline or a fixture).
+    /// Whether prices can come from the network.
     pub network: bool,
-    /// yahoo | offline | fixture
+    /// The quote source: `yahoo`, `offline` or `fixture`.
     pub quote_source: &'static str,
-    /// The last-known-price cache file, when enabled.
+    /// The path of the price cache, if it is used.
     pub cache_path: Option<PathBuf>,
+    /// The settings for policy checks.
     pub policy_options: analytics::PolicyOptions,
-    /// `<data_dir>/<id>/snapshots.jsonl`, read by get_performance.
+    /// The path of the snapshot file.
     pub snapshots_path: Option<PathBuf>,
 }
 
 impl ServedPortfolio {
+    /// Returns `true` if the portfolio file is encrypted.
     pub fn encrypted(&self) -> bool {
         self.path.ends_with(".gpg")
     }
 
-    /// Workspace `INVESTMENT_POLICY.md`, if present.
+    /// Returns the path of `INVESTMENT_POLICY.md` in the workspace, if that file
+    /// exists.
     pub fn policy_md_path(&self) -> Option<PathBuf> {
         self.workspace_dir
             .as_ref()
@@ -106,8 +128,7 @@ impl ServedPortfolio {
     }
 }
 
-/// The provider for `configured` (`PORTFOLIO_RS_QUOTES`): `--offline` wins
-/// over everything but a fixture.
+/// Returns the offline source if `offline` is set, but keeps a fixture.
 fn quote_provider(configured: &AnyProvider, offline: bool) -> AnyProvider {
     match configured {
         AnyProvider::Fixture(_) => configured.clone(),
@@ -116,7 +137,16 @@ fn quote_provider(configured: &AnyProvider, offline: bool) -> AnyProvider {
     }
 }
 
-/// Load the portfolio selected by `opts`. Never writes the app config.
+/// Loads the portfolio that `opts` selects.
+///
+/// A policy that cannot be loaded is not an error. The reason is stored in
+/// [`ServedPortfolio::policy_error`].
+///
+/// # Errors
+///
+/// Returns an error if the portfolio id contains other characters than letters,
+/// digits, `-` and `_`, if no portfolio is selected or if its file cannot be
+/// read.
 pub async fn load(opts: &McpOptions) -> Result<ServedPortfolio> {
     let id = opts
         .portfolio_id
@@ -236,7 +266,12 @@ pub async fn load(opts: &McpOptions) -> Result<ServedPortfolio> {
     })
 }
 
-/// Serve `opts` over stdin/stdout until the client disconnects.
+/// Runs the server on the standard input and output until the client
+/// disconnects.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio cannot be loaded or the connection fails.
 pub async fn serve_stdio(opts: McpOptions) -> Result<()> {
     let served = load(&opts).await?;
     eprintln!(
@@ -255,10 +290,16 @@ pub async fn serve_stdio(opts: McpOptions) -> Result<()> {
     Ok(())
 }
 
-/// Value the portfolio selected by `opts` and upsert today's snapshot.
-/// Returns the snapshot file path, what happened to the line, and whether
-/// the new snapshot was complete. Used by `portfolio_rs snapshot`; the MCP
-/// server itself never writes snapshots.
+/// Stores the current value of the portfolio that `opts` selects.
+///
+/// Returns the path of the snapshot file, what happened to the snapshot, and
+/// whether it contains the value of every position. The server itself never
+/// writes snapshots.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio cannot be loaded or is not valid, or if
+/// the snapshot cannot be written.
 pub async fn record_snapshot(opts: &McpOptions) -> Result<(PathBuf, snapshots::Upsert, bool)> {
     let today = chrono::Local::now()
         .date_naive()
@@ -267,7 +308,7 @@ pub async fn record_snapshot(opts: &McpOptions) -> Result<(PathBuf, snapshots::U
     record_snapshot_on(load(opts).await?, &today).await
 }
 
-/// [`record_snapshot`] for an already loaded portfolio and a given date.
+/// Stores the current value of a loaded portfolio under the date `today`.
 async fn record_snapshot_on(
     served: ServedPortfolio,
     today: &str,
@@ -352,7 +393,7 @@ mod tests {
     }
 
     /// Without a snapshot dir nothing is written and the error says how to
-    /// configure one; with one, the snapshot lands under the given date.
+    /// configure one. With one, the snapshot lands under the given date.
     #[tokio::test]
     async fn record_snapshot_needs_a_data_dir() {
         let tmp = tempfile::tempdir().unwrap();

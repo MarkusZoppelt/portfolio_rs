@@ -1,6 +1,7 @@
-//! Pure portfolio analytics behind the MCP tools.
+//! The calculations behind the MCP tools.
 //!
-//! Everything here works on an already priced [`Portfolio`]; nothing does I/O.
+//! All functions work on a [`Portfolio`] whose prices are already loaded. They
+//! do not read files or use the network.
 
 use super::dto::*;
 use crate::money::{dec, div, percent_of, saturating_sum, to_f64, Decimal};
@@ -16,7 +17,7 @@ fn pid(p: &PortfolioPosition) -> String {
     p.id().unwrap_or_default().to_string()
 }
 
-/// cash | market | manual
+/// Returns the kind of a position: `cash`, `market` or `manual`.
 pub fn kind(p: &PortfolioPosition) -> &'static str {
     if p.is_cash() {
         "cash"
@@ -46,8 +47,9 @@ fn price_status(p: &PortfolioPosition) -> &'static str {
     }
 }
 
-/// live | cache | fixture | none (cash, manual and unpriced positions: none);
-/// set whenever a native price is shown, also when its FX rate is missing.
+/// Returns where the price of a position came from.
+///
+/// This is `live`, `cache` or `fixture`, or `none` if there is no price.
 pub fn price_source(p: &PortfolioPosition) -> &'static str {
     match p.price_source() {
         // Wherever a native price is shown, also without an FX rate.
@@ -56,8 +58,8 @@ pub fn price_source(p: &PortfolioPosition) -> &'static str {
     }
 }
 
-/// Oldest `priceAsOf` among the priced market positions, and the ids of
-/// those whose price or FX rate is stale (older than `--stale-after`).
+/// Returns the time of the oldest price and the ids of all positions whose price
+/// or exchange rate is too old.
 pub fn price_freshness(portfolio: &Portfolio) -> (Option<String>, Vec<String>) {
     let priced: Vec<_> = portfolio
         .positions
@@ -82,8 +84,8 @@ pub fn price_freshness(portfolio: &Portfolio) -> (Option<String>, Vec<String>) {
     (oldest, stale)
 }
 
-/// complete | partial | stale (see `Meta::data_status`).
-/// `get_performance` sets `insufficient_history` itself; this helper does not.
+/// Returns `partial` if `complete` is `false`, `stale` if `has_stale` is `true`,
+/// and `complete` otherwise.
 pub fn data_status(complete: bool, has_stale: bool) -> &'static str {
     if !complete {
         "partial"
@@ -94,7 +96,9 @@ pub fn data_status(complete: bool, has_stale: bool) -> &'static str {
     }
 }
 
-/// Base-currency value, `None` when unknown (no live price or FX rate).
+/// Returns the value of a position in the base currency.
+///
+/// Returns `None` if the price or the exchange rate is not known.
 pub fn value_base(p: &PortfolioPosition) -> Option<Decimal> {
     if p.ticker().is_some() && !p.has_market_price() {
         None
@@ -107,23 +111,26 @@ fn total_known(positions: &[&PortfolioPosition]) -> Decimal {
     saturating_sum(positions.iter().filter_map(|p| value_base(p)))
 }
 
-/// Portfolio-level cost basis and PnL, in the same scope as the CLI
-/// `balances` totals ([`Portfolio::cost_basis_totals`]): every non-cash
-/// position, manual holdings valued at their `Amount`. Day PnL covers the
-/// market positions (manual holdings have no quote). Positions without a
-/// base value or without the input are left out and `partial` is set, so a
-/// partial sum is always flagged. A total is null only when no position
-/// contributes.
+/// The profit or loss of a whole portfolio, in the base currency.
+///
+/// Cash is not included. A total covers only positions where the amount is
+/// known, and is `None` if there are none.
 pub struct PortfolioPnl {
+    /// Whether a position is missing from one of the totals.
     pub partial: bool,
+    /// The purchase cost.
     pub invested: Option<Decimal>,
+    /// The unrealized profit or loss.
     pub unrealized_pnl: Option<Decimal>,
+    /// The unrealized profit or loss in percent of `invested`.
     pub unrealized_pnl_percent: Option<Decimal>,
+    /// The change of all market positions since the previous close.
     pub day_pnl: Option<Decimal>,
 }
 
-/// Sum of the known parts; `None` only when none is known and `scope` was
-/// not empty. Sets `partial` when any part is unknown.
+/// Adds up the known amounts, and sets `partial` if any amount is not known.
+///
+/// Returns `None` if no amount is known, unless `scope` is empty.
 fn sum_known(
     scope: &[&PortfolioPosition],
     partial: &mut bool,
@@ -135,6 +142,7 @@ fn sum_known(
     (!known.is_empty() || scope.is_empty()).then(|| saturating_sum(known))
 }
 
+/// Calculates the profit or loss of a whole portfolio.
 pub fn portfolio_pnl(portfolio: &Portfolio) -> PortfolioPnl {
     let costed: Vec<&PortfolioPosition> = portfolio
         .positions
@@ -173,6 +181,11 @@ pub fn portfolio_pnl(portfolio: &Portfolio) -> PortfolioPnl {
     }
 }
 
+/// Returns the positions for the `get_positions` tool, the total value and the
+/// value of all cash.
+///
+/// `base` is the base currency. `include_manual` and `asset_class` filter the
+/// rows, but not the totals.
 pub fn position_rows(
     portfolio: &Portfolio,
     base: &str,
@@ -201,7 +214,7 @@ pub fn position_rows(
             let value = value_base(p);
             let market = kind(p) == "market";
             // Cost basis for market and manual rows, so the rows add up to
-            // the portfolio totals; cash has none.
+            // the portfolio totals. Cash has none.
             let costed = !p.is_cash();
             let invested = p.total_invested_dec().filter(|_| costed);
             let pnl = p.pnl_dec().filter(|_| costed);
@@ -213,7 +226,7 @@ pub fn position_rows(
                 asset_class: p.asset_class().to_string(),
                 kind: kind(p).to_string(),
                 quantity: qty(p.quantity_dec()),
-                // The native quote stays even without FX; only base values
+                // The native quote stays even without FX. Only base values
                 // are null then.
                 price: (market && p.has_native_price())
                     .then(|| to_f64(dec(p.market_price()).round_dp(6))),
@@ -281,7 +294,7 @@ pub fn position_rows(
     (rows, reported_total, reported_cash)
 }
 
-/// Data-quality findings that also go into every response's `warnings`.
+/// Returns a finding for each problem with the data, such as a missing price.
 pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
     let mut out = Vec::new();
     let (oldest, stale) = price_freshness(portfolio);
@@ -428,8 +441,10 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
     out
 }
 
-/// Missing prices / FX for the `dataQuality` block. `complete` is
-/// `affected_positions.is_empty()`.
+/// Returns the prices and exchange rates that are missing.
+///
+/// The portfolio is complete if
+/// [`affected_positions`](DataQuality::affected_positions) is empty.
 pub fn data_quality_summary(portfolio: &Portfolio, base: &str) -> DataQuality {
     let mut dq = DataQuality::default();
     for p in portfolio
@@ -460,10 +475,12 @@ pub fn data_quality_summary(portfolio: &Portfolio, base: &str) -> DataQuality {
     dq
 }
 
-/// connected | partial | offline (fixture under a quote fixture), from the quotes actually present: offline
-/// when no market position has a fresh (non-cached) quote, connected when
-/// every market position has a fresh quote and FX rate, partial otherwise
-/// (including quotes without FX).
+/// Returns how many market positions have a current price.
+///
+/// - `connected`: All of them, or there are no market positions.
+/// - `partial`: Some of them, or an exchange rate is missing.
+/// - `offline`: None of them. Prices from the cache do not count.
+/// - `fixture`: The prices come from a fixture.
 pub fn network_status(portfolio: &Portfolio) -> &'static str {
     if portfolio.quotes_fixture {
         return "fixture";
@@ -494,6 +511,7 @@ pub fn network_status(portfolio: &Portfolio) -> &'static str {
     }
 }
 
+/// Returns the finding for a portfolio without a policy.
 pub fn no_policy_finding() -> Finding {
     Finding::new(
         "no_policy",
@@ -503,14 +521,15 @@ pub fn no_policy_finding() -> Finding {
     )
 }
 
-/// An excluded position's upper bound for certain-breach checks. Estimates
-/// (cost basis, an expired cache entry) are never bounds, because a position
-/// can gain far more than any factor: the position is unbounded (`None`).
-/// Only a last price that is not an assumption (a native quote fresh within
-/// the cache max-age, excluded for want of an FX rate) bounds it at
-/// `PLAUSIBLE_PRICE_FACTOR`× that price.
+/// How many times its last price a position may be worth at most.
+///
+/// A policy check uses this for a position that has a recent price but no
+/// exchange rate. An old price or the purchase cost says nothing about the
+/// largest possible value.
 pub const PLAUSIBLE_PRICE_FACTOR: f64 = 2.0;
 
+/// Returns the largest plausible value of a position without a value, or `None`
+/// if there is no limit.
 fn excluded_max(p: &PortfolioPosition) -> Option<Decimal> {
     match p.excluded_estimate() {
         Some((v, ExcludedBasis::LastPrice)) if p.estimate_assumed_as_of().is_none() => {
@@ -520,17 +539,21 @@ fn excluded_max(p: &PortfolioPosition) -> Option<Decimal> {
     }
 }
 
-/// Sum of maximum plausible values; `None` (unbounded) if any is unbounded.
+/// Adds up the largest plausible values. Returns `None` if one of them has no
+/// limit.
 fn sum_max<'a>(it: impl Iterator<Item = &'a &'a PortfolioPosition>) -> Option<Decimal> {
     it.map(|p| excluded_max(p))
         .collect::<Option<Vec<_>>>()
         .map(saturating_sum)
 }
 
-/// Share range of a part `priced` (plus own excluded positions up to
-/// `own_max`) when other excluded positions are worth 0..`other_max`.
-/// `None` bounds are unbounded; `own_any`/`other_any` say whether there are
-/// such positions at all.
+/// Returns the smallest and the largest possible share of an asset class or
+/// position in percent, if some values are not known.
+///
+/// `priced` is its known value and `total` the known value of the portfolio.
+/// `own` and `other` describe the positions without a value, inside and outside
+/// of it. The first part tells whether there are any. The second part is the
+/// most they can be worth, or `None` if there is no limit.
 pub fn share_range(
     priced: Decimal,
     total: Decimal,
@@ -552,36 +575,48 @@ pub fn share_range(
     (min, max)
 }
 
+/// The share of each asset class.
 pub struct Allocation {
-    /// Sum of the priced positions only (unrounded; percentages use this).
+    /// The exact value of all positions where it is known.
     pub total: Decimal,
-    /// `total` as the sum of per-position rounded values (what `totalValue` reports).
+    /// The sum of the rounded values, as shown to the user.
     pub reported_total: f64,
-    /// Every included position has a value.
+    /// Whether the value of every included position is known.
     pub complete: bool,
-    /// Partial, but the excluded positions' estimated share is below the
-    /// materiality threshold: judged on the priced part as if complete.
+    /// Whether the positions without a value are too small to matter.
+    ///
+    /// The checks then treat the allocation as if it were complete.
     pub immaterial: bool,
-    /// Excluded share with cost-basis estimates scaled by their class's
-    /// plausible-gain factor (what `immaterial` compares to the threshold);
-    /// `None` when an estimate or a factor is missing.
+    /// The estimated share that is compared with
+    /// [`PolicyOptions::possible_breach_min_share`].
+    ///
+    /// Estimates from purchase costs are multiplied by
+    /// [`PolicyOptions::gain_factor`]. `None` if there is no estimate or
+    /// factor.
     pub materiality_share: Option<f64>,
-    /// Plausible-gain factor used per class with a cost-basis estimate.
+    /// The factors that were used, by asset class.
     pub gain_factors: std::collections::BTreeMap<String, f64>,
+    /// The asset classes, largest value first.
     pub classes: Vec<ClassAllocation>,
+    /// Asset classes that have no target.
     pub untargeted: Vec<String>,
+    /// Asset classes with a target that are not in the portfolio.
     pub missing: Vec<String>,
-    /// Ids of included positions without a base value (left out of `total`).
+    /// The ids of all positions whose value is not known.
     pub excluded_positions: Vec<String>,
-    /// Estimated share of the excluded positions (last cached price, else
-    /// cost basis) in (priced total + estimate); null when one has neither.
+    /// The estimated share of those positions in percent.
     pub excluded_value_share: Option<f64>,
+    /// What the estimate uses. See [`ExcludedBasis::as_str`].
     pub excluded_value_basis: Option<&'static str>,
-    /// Maximum plausible value of all excluded positions (`None`: unbounded;
-    /// zero when nothing is excluded).
+    /// The most that those positions can be worth, or `None` if there is no
+    /// limit.
     pub excluded_max: Option<Decimal>,
 }
 
+/// Calculates the share of each asset class with the default [`PolicyOptions`].
+///
+/// The targets come from `policy`. `include_cash` and `include_manual` select
+/// which positions count.
 pub fn allocation(
     portfolio: &Portfolio,
     policy: Option<&Policy>,
@@ -597,12 +632,10 @@ pub fn allocation(
     )
 }
 
-/// [`allocation`] with the materiality rule: the excluded positions are
-/// immaterial (`immaterial: true`, judged on the priced part as if complete)
-/// when every one has an estimate and the estimated share, with each
-/// cost-basis estimate scaled by its class's plausible-gain factor, is below
-/// `opts.possible_breach_min_share`. A cost-basis estimate in a class without
-/// a factor (crypto, single stocks) is never immaterial.
+/// Calculates the share of each asset class.
+///
+/// This works like [`allocation`]. `opts` decides when positions without a
+/// value are too small to matter.
 pub fn allocation_with(
     portfolio: &Portfolio,
     policy: Option<&Policy>,
@@ -650,8 +683,8 @@ pub fn allocation_with(
             )
         }
     };
-    // Plausible-gain factors: 1 for a last price (rule b), the class factor
-    // for a cost basis; `None` when one has no estimate or no factor.
+    // Plausible-gain factors: 1 for a last price, the class factor
+    // for a cost basis. `None` when one has no estimate or no factor.
     let mut gain_factors: std::collections::BTreeMap<String, f64> = Default::default();
     let weighted: Option<Decimal> = excluded
         .iter()
@@ -678,7 +711,7 @@ pub fn allocation_with(
     let mut order: Vec<String> = Vec::new();
     let mut values: HashMap<String, (String, Option<Decimal>)> = HashMap::new();
     let mut priced: HashMap<String, Decimal> = HashMap::new();
-    // Running sum of money(value) per class; reported class value is round2 of this.
+    // Running sum of money(value) per class. Reported class value is round2 of this.
     let mut rounded_sums: HashMap<String, f64> = HashMap::new();
     for p in &included {
         let key = p.asset_class().to_lowercase();
@@ -795,7 +828,8 @@ pub fn allocation_with(
     }
 }
 
-/// Band status of a share range: set only when the whole range agrees.
+/// Returns the status of a share that is only known to be between `min` and
+/// `max`.
 fn range_status(min: f64, max: f64, low: f64, high: f64) -> &'static str {
     if min > high {
         "above_band"
@@ -808,11 +842,11 @@ fn range_status(min: f64, max: f64, low: f64, high: f64) -> &'static str {
     }
 }
 
-/// What a class row is judged on: its exact value (`Ok`, complete or
-/// immaterial data) or, with partial data, its possible share range (`Err`).
+/// What an asset class is checked with. This is its value, or the smallest and
+/// largest possible share if some values are not known.
 type ClassBasis = Result<Decimal, (f64, f64)>;
 
-/// A class value is unknown only with partial data, which always has a range.
+/// Returns the value if it is known, and the possible range otherwise.
 fn class_basis(value: Option<Decimal>, range: Option<(f64, f64)>) -> ClassBasis {
     range.map_or(Ok(value.unwrap_or_default()), Err)
 }
@@ -875,32 +909,46 @@ fn class_row(
     row
 }
 
+/// The result of [`check_policy`].
 pub struct PolicyCheck {
+    /// Everything that was found.
     pub findings: Vec<Finding>,
+    /// The result for each limit of the policy.
     pub checks: Vec<ConstraintCheckRow>,
 }
 
-/// Tuning for [`check_policy_with`].
+/// Decides how a policy check treats positions without a value.
 #[derive(Debug, Clone)]
 pub struct PolicyOptions {
-    /// When the excluded positions' estimated share is below this percent
-    /// of the total, judge the priced part with normal severity (and a note).
+    /// The share in percent below which these positions are ignored.
+    ///
+    /// If their estimated share is smaller, the check only uses positions with
+    /// a value. Otherwise it reports a violation only if it is certain, and
+    /// warns about possible ones.
     pub possible_breach_min_share: f64,
-    /// Per-class overrides of the plausible-gain factor applied to cost-basis
-    /// estimates (lowercase class → factor; `None`: never immaterial).
+    /// How much an asset class may have gained since the purchase.
+    ///
+    /// Each entry has the name of an asset class in lowercase and a factor. It
+    /// replaces the default from [`PolicyOptions::gain_factor`]. With `None`,
+    /// positions in this class are never ignored if only their purchase cost is
+    /// known.
     pub gain_factors: Vec<(String, Option<f64>)>,
 }
 
+/// The default for [`PolicyOptions::possible_breach_min_share`].
 pub const DEFAULT_POSSIBLE_BREACH_MIN_SHARE: f64 = 0.5;
 
-/// Default plausible-gain factor for a cost-basis estimate (Finance L2):
-/// diversified classes (funds, ETFs, bonds, gold, commodities) can plausibly
-/// be worth up to 3× cost; crypto, single stocks and any other class have no
-/// plausible bound, so their cost-basis estimate is never immaterial.
+/// The default factor for asset classes that rarely multiply in value. See
+/// [`PolicyOptions::gain_factor`].
 pub const DEFAULT_GAIN_FACTOR: f64 = 3.0;
 
 impl PolicyOptions {
-    /// The plausible-gain factor for a cost-basis estimate in `class`.
+    /// Returns how many times its purchase cost a position in `class` may be
+    /// worth.
+    ///
+    /// The default is [`DEFAULT_GAIN_FACTOR`] for funds, bonds, gold and
+    /// commodities. All other classes, such as stocks and crypto, have no limit
+    /// and return `None`.
     pub fn gain_factor(&self, class: &str) -> Option<f64> {
         let key = class.to_lowercase();
         // Repeated `--gain-factor` flags: the last one for this class wins.
@@ -924,11 +972,13 @@ impl Default for PolicyOptions {
     }
 }
 
+/// Checks a portfolio against a policy with the default [`PolicyOptions`].
 pub fn check_policy(portfolio: &Portfolio, policy: &Policy) -> PolicyCheck {
     check_policy_with(portfolio, policy, PolicyOptions::default())
 }
 
-/// `--gain-factor` classes that match no asset class in the portfolio.
+/// Returns a finding if [`PolicyOptions::gain_factors`] names an asset class
+/// that is not in the portfolio.
 pub fn unknown_gain_factor_findings(portfolio: &Portfolio, opts: &PolicyOptions) -> Vec<Finding> {
     let known: std::collections::BTreeSet<String> = portfolio
         .positions
@@ -958,6 +1008,9 @@ pub fn unknown_gain_factor_findings(portfolio: &Portfolio, opts: &PolicyOptions)
     .detail(json!({ "classes": unknown }))]
 }
 
+/// Checks a portfolio against a policy.
+///
+/// This checks the target of each asset class and all limits.
 pub fn check_policy_with(
     portfolio: &Portfolio,
     policy: &Policy,
@@ -1088,7 +1141,7 @@ pub fn check_policy_with(
     let c = &policy.constraints;
     // With partial data a share is a range: [v / (total + max excluded),
     // v / total]. A breach is reported only when the whole range is over the
-    // limit; a range straddling it is a possible_breach warning.
+    // limit. A range straddling it is a possible_breach warning.
     let partial = !alloc.complete && !alloc.immaterial;
     let mut possible: Vec<serde_json::Value> = Vec::new();
     if let Some(min) = c.minimum_cash_amount {
@@ -1226,7 +1279,7 @@ pub fn check_policy_with(
         }
     }
     if partial {
-        // N4: at most one possible_breach per class and limit; the others'
+        // At most one possible_breach per class and limit. The others'
         // positions are listed on the first.
         let key = |f: &Finding| {
             let code = f
@@ -1337,12 +1390,11 @@ pub fn check_policy_with(
     PolicyCheck { findings, checks }
 }
 
-/// Synthesized transactions (one per purchase), sorted by date then id.
+/// Creates a list of transactions from the recorded purchases, sorted by date.
 ///
-/// A cash position without entries gets one opening deposit dated at the
-/// earliest purchase date in the portfolio, else `file_date` (the data
-/// file's modification date), with fees 0, `synthesized: true` and
-/// `dateSource` naming which.
+/// A cash position without entries has a single deposit with its whole balance.
+/// Its date is that of the earliest purchase in the portfolio. If there is
+/// none, it is `file_date`, the day on which the file was last changed.
 pub fn transactions(
     portfolio: &Portfolio,
     base: &str,
@@ -1542,7 +1594,7 @@ mod tests {
     #[test]
     fn share_range_bounds_own_and_other_exclusions() {
         let d = dec;
-        // priced 50 of 100; own excluded up to 50, others up to 100.
+        // priced 50 of 100. Own excluded up to 50, others up to 100.
         let (min, max) = share_range(
             d(50.0),
             d(100.0),
@@ -1571,7 +1623,7 @@ mod tests {
         assert_eq!(range_status(30.0, 45.0, 40.0, 50.0), "unknown");
     }
 
-    /// A fresh last price bounds an excluded position at twice its value;
+    /// A fresh last price bounds an excluded position at twice its value.
     /// `allocation` is `allocation_with` under the default options.
     #[test]
     fn allocation_bounds_last_price_exclusions() {
@@ -1592,7 +1644,7 @@ mod tests {
     }
 
     /// Partial data: Stocks is above its band whatever the excluded crypto
-    /// is worth; the drift uses the nearest possible share.
+    /// is worth. The drift uses the nearest possible share.
     #[test]
     fn partial_data_reports_certain_breaches_from_the_nearest_share() {
         let pf = portfolio(vec![
@@ -1650,7 +1702,7 @@ mod tests {
         ));
     }
 
-    /// An invalid policy and too little cash are both reported; without
+    /// An invalid policy and too little cash are both reported. Without
     /// position or class limits no limit rows are produced.
     #[test]
     fn invalid_policy_and_low_cash_are_findings() {
@@ -1662,7 +1714,7 @@ mod tests {
             "[constraints]\nminimum_cash_amount = 1000.0\n\
              [[allocations]]\nasset_class = \"Stocks\"\ntarget_percent = 100.0\n",
         );
-        // Parsing validates; a policy edited in memory may no longer be valid.
+        // Parsing validates. A policy edited in memory may no longer be valid.
         pol.allocations[0].target_percent = 60.0;
         let check = check_policy(&pf, &pol);
         let c = codes(&check);
@@ -1757,7 +1809,7 @@ mod tests {
             "Stocks is 60.00% of the portfolio (limit 55.00%)."
         );
         assert!(find("checks_incomplete").next().is_none());
-        // Exact shares on the rows; the empty RealEstate class has no class row.
+        // Exact shares on the rows. The empty RealEstate class has no class row.
         let s1 = check
             .checks
             .iter()
@@ -1925,8 +1977,8 @@ mod tests {
         assert_eq!(dq.affected_classes, vec!["Crypto", "Stocks"]);
     }
 
-    /// Without a policy every held class is untargeted and none is missing;
-    /// an estimate in an assumed currency names that basis.
+    /// Without a policy every held class is untargeted and none is missing.
+    /// An estimate in an assumed currency names that basis.
     #[test]
     fn allocation_without_policy_and_an_assumed_currency_estimate() {
         let pf = portfolio(vec![

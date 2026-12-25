@@ -1,18 +1,28 @@
+//! The history of total values that the `balances` command records.
+//!
+//! It is stored in the directory `database` in the current directory. On Unix,
+//! only the owner can read it.
+
 use crate::portfolio::Portfolio;
 use eyre::{Result, WrapErr};
 use std::path::Path;
 
-/// The balance history, relative to the current directory.
+/// The directory of the database, relative to the current directory.
 const DB_PATH: &str = "database";
 
-/// Open the balance history database, readable by the owner only.
+/// Opens the history of total values. Creates it if it does not exist.
+///
+/// # Errors
+///
+/// Returns an error if the directory cannot be created or the database cannot
+/// be opened, for example because another process is using it.
 pub fn open_db() -> Result<sled::Db> {
     open_private(Path::new(DB_PATH))
 }
 
-/// Open the sled database at `dir`. A new `dir` is created 0700 before sled
-/// writes into it, so its files are never readable by others; an existing
-/// one is tightened to 0700 (subdirectories) and 0600 (files) as well.
+/// Opens the database in `dir` and makes sure that only its owner can read it.
+///
+/// A new directory gets its permissions before anything is written to it.
 fn open_private(dir: &Path) -> Result<sled::Db> {
     create_private_dir(dir)?;
     let db = sled::open(dir).wrap_err("failed to open database")?;
@@ -38,7 +48,8 @@ fn create_private_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Best effort: directories 0700, files 0600, below and including `dir`.
+/// Gives only the owner access to `dir` and everything in it. Failures are
+/// ignored.
 #[cfg(unix)]
 fn restrict_permissions(dir: &Path) {
     use std::os::unix::fs::PermissionsExt;
@@ -61,6 +72,11 @@ fn restrict_permissions(dir: &Path) {
 #[cfg(not(unix))]
 fn restrict_permissions(_dir: &Path) {}
 
+/// Adds the current total value to the history, with the local time as its key.
+///
+/// # Errors
+///
+/// Returns an error if the database cannot be opened or written.
 pub fn store_balance_in_db(portfolio: &Portfolio) -> Result<()> {
     let db = open_db()?;
     let curr_value = portfolio.total_value();
@@ -72,7 +88,7 @@ pub fn store_balance_in_db(portfolio: &Portfolio) -> Result<()> {
 
     // block until all operations are stable on disk
     db.flush().wrap_err("failed to flush database to disk")?;
-    // The flush may have created segment files; the 0700 directory already
+    // The flush may have created segment files. The 0700 directory already
     // keeps them private, this keeps the modes consistent.
     restrict_permissions(Path::new(DB_PATH));
 

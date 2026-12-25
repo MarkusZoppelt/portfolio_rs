@@ -1,3 +1,5 @@
+//! The `api` command.
+
 use clap::ArgMatches;
 use eyre::Result;
 
@@ -5,6 +7,12 @@ use crate::api::{run_server, ServerConfig};
 use crate::commands::{defaulted_arg, load_positions_checked, resolve_portfolio_file};
 use crate::AppConfig;
 
+/// Starts the HTTP server.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid or the server cannot
+/// start.
 pub async fn handle_api(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let filename = resolve_portfolio_file(sub_matches, cfg);
     let positions_json = load_positions_checked(&filename)?;

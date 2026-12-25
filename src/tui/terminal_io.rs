@@ -1,9 +1,7 @@
-//! The real terminal: raw mode, the alternate screen and crossterm events.
+//! Starts and restores the real terminal.
 //!
-//! Excluded from coverage because it needs an interactive TTY. Everything
-//! it calls (app setup, background tasks, the event loop, rendering) lives in
-//! covered modules and runs under test with a `TestBackend` and scripted
-//! events.
+//! This file is excluded from the coverage gate (`*_io.rs`), because it needs a
+//! terminal. Everything it calls is tested without one.
 
 use std::io;
 use std::sync::Arc;
@@ -25,6 +23,16 @@ use super::runtime::{
 use super::Tab;
 use crate::portfolio::Portfolio;
 
+/// Runs the terminal UI until the user quits.
+///
+/// `positions_str` is the text of the file at `data_file_path`. `tab` is the
+/// first tab to show. `disabled_components` contains the names of hidden parts,
+/// see [`Component`](super::Component).
+///
+/// # Errors
+///
+/// Returns an error if a name in `disabled_components` is not known or the
+/// terminal cannot be used.
 pub async fn run_tui(
     portfolio: Portfolio,
     currency: String,
@@ -71,7 +79,7 @@ pub async fn run_tui(
     Ok(())
 }
 
-/// The next terminal event, waiting at most 100 ms for one.
+/// Waits up to 100 ms for the next event.
 fn next_event() -> io::Result<Option<Event>> {
     if event::poll(Duration::from_millis(100))? {
         event::read().map(Some)

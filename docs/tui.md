@@ -47,14 +47,14 @@ portfolio_rs --disable asset_class,amount example_data.json
 
 - `h` / `l` : Switch tabs left/right (vim-style)
 - `j` / `k` : Navigate up/down (select positions in Balances tab)
-- `e` : Edit selected position amount (in Balances tab)
+- `e` : Add or edit purchases of the selected position (in Balances tab)
 - `Tab` / `←` `→` : Switch between tabs
 - `1-2` : Jump directly to specific tabs
 - `q` / `Esc` : Quit the application
 
 ## Editing
 
-- Select any position with `j`/`k` and press `e` to edit
+- Select any position with `j`/`k` and press `e` to add or edit its purchases
 - Real-time balance preview and input validation
 - Changes are saved automatically to your data file
 - Type the date of a purchase as digits only. The form adds the dashes, so

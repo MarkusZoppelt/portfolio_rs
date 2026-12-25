@@ -1,133 +1,177 @@
-//! Wire types for the MCP server (camelCase JSON, `schemaVersion: 1`).
+//! The inputs and outputs of the MCP tools.
 //!
-//! Money is a JSON number rounded to 2 decimals, quantities to 8 decimals,
-//! and `null` always means "unknown", never zero.
+//! The JSON fields are in camelCase. Amounts have at most two decimal places
+//! and quantities at most eight. `null` means that a value is not known, which
+//! is not the same as zero.
+//!
+//! The comments on these types are part of the tool descriptions that a client
+//! receives. They use the JSON names and text values for that reason.
 
 use crate::money::{to_f64, Decimal};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The version of the output format.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// Round a money amount to 2 decimals for the wire.
+/// Converts an amount to an `f64` with two decimal places.
 pub fn money(d: Decimal) -> f64 {
     to_f64(d.round_dp(2))
 }
 
-/// Round a percentage (or percentage points) to 2 decimals.
+/// Converts a percentage to an `f64` with two decimal places.
 pub fn pct(d: Decimal) -> f64 {
     to_f64(d.round_dp(2))
 }
 
-/// Round a quantity to 8 decimals.
+/// Converts a quantity to an `f64` with eight decimal places.
 pub fn qty(d: Decimal) -> f64 {
     to_f64(d.round_dp(8))
 }
 
-/// Round an `f64` money value to 2 decimals.
+/// Rounds an amount to two decimal places.
 pub fn money_f(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Sum of already-rounded money amounts, rounded once more so binary float
-/// noise cannot move the total by a cent.
+/// Adds up amounts that are already rounded, and rounds the result.
 ///
-/// Portfolio totals must be this sum of the reported per-position values, not
-/// `money` of the unrounded sum: those differ by 0.01 when several `.xx5`
-/// fractions round the same way (1.375 + 1.375 is 2.75 rounded, but 1.38 + 1.38
-/// is 2.76).
+/// Use this for every total that is shown next to its parts, so that they add
+/// up exactly. Rounding only the total can give a different result. For
+/// example, 1.375 + 1.375 is 2.75, but the rounded parts 1.38 + 1.38 are 2.76.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::mcp::dto::sum_money;
+///
+/// assert_eq!(sum_money([1.38, 1.38]), 2.76);
+/// ```
 pub fn sum_money(values: impl IntoIterator<Item = f64>) -> f64 {
     money_f(values.into_iter().sum())
 }
 
-/// Common fields of every tool response.
+/// Fields that every tool response has.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Meta {
+    /// Version of the output format.
     pub schema_version: u32,
+    /// Id of the portfolio.
     pub portfolio_id: String,
-    /// RFC 3339 timestamp with UTC offset.
+    /// Time of the response (RFC 3339).
     pub as_of: String,
+    /// Currency of all totals.
     pub base_currency: String,
-    /// False when any price or FX rate is missing: totals, weights and
-    /// allocation then cover only the priced positions (see `dataQuality`).
+    /// False if a price or an exchange rate is missing. Totals then cover only
+    /// the other positions. See `dataQuality`.
     pub complete: bool,
+    /// What is missing if `complete` is false.
     pub data_quality: DataQuality,
-    /// True when any used price or FX rate is older than the stale threshold
-    /// (`--stale-after`, default 3 days), live or from the last-known-price
-    /// cache (see `stalePositions`). Stale prices still count towards
+    /// True if a price or an exchange rate is too old. The limit is
+    /// `--stale-after`, by default 3 days. Stale prices still count towards
     /// `complete`.
     pub has_stale: bool,
-    /// connected | partial | offline | fixture, derived from the quotes actually
-    /// present; identical across all tools and `get_context`.
+    /// `connected`, `partial`, `offline` or `fixture`. Shows how many prices
+    /// are current.
     pub network_status: String,
-    /// Oldest `priceAsOf` among the priced market positions; null when none
-    /// reports one.
+    /// Time of the oldest price. Null if no price has a time.
     pub price_as_of: Option<String>,
-    /// `pos_` ids whose price or FX rate is stale (see `hasStale`).
+    /// Ids of the positions whose price or exchange rate is too old.
     pub stale_positions: Vec<String>,
-    /// complete (every value known and fresh) | partial (`complete` is
-    /// false) | stale (all known, but some older than the stale threshold).
-    /// `get_performance` may also report `insufficient_history` when there is
-    /// no usable start snapshot (`complete` is false, `method` is `none`).
-    /// Other tools never use that value; `complete` | `partial` | `stale` are
-    /// unchanged.
+    /// `complete`, `partial` (`complete` is false) or `stale` (`hasStale` is
+    /// true). `get_performance` can also return `insufficient_history` if there
+    /// is no snapshot to compare with.
     pub data_status: String,
-    /// Data-quality and policy warnings, each emitted once per response.
+    /// Problems with the data or the policy. Each one is listed once.
     pub warnings: Vec<Finding>,
 }
 
-/// What is missing when `complete` is false.
+/// What is missing if `complete` is false.
 #[derive(Debug, Clone, Default, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataQuality {
-    /// Tickers without a live quote.
+    /// Tickers without a price.
     pub missing_prices: Vec<String>,
-    /// FX pairs (`FROM/TO`) without a rate, e.g. `USD/EUR`.
+    /// Currency pairs without an exchange rate, such as `USD/EUR`.
     pub missing_fx: Vec<String>,
-    /// `pos_` ids whose value is unknown.
+    /// Ids of the positions whose value is not known.
     pub affected_positions: Vec<String>,
-    /// Asset classes whose value is unknown or incomplete.
+    /// Asset classes whose value is not known.
     pub affected_classes: Vec<String>,
 }
 
+/// Writes the schema of an enum as a plain list of its values.
+///
+/// By default, an enum with documented variants becomes a `oneOf` with one
+/// schema for each variant. Some clients do not support that.
+fn plain_enum(schema: &mut schemars::Schema) {
+    let values: Vec<Value> = schema
+        .remove("oneOf")
+        .iter()
+        .flat_map(|variants| variants.as_array().into_iter().flatten())
+        .map(|variant| variant["const"].clone())
+        .collect();
+    schema.insert("type".to_string(), "string".into());
+    schema.insert("enum".to_string(), values.into());
+}
+
+/// How serious a finding is.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
 #[serde(rename_all = "lowercase")]
+#[schemars(transform = plain_enum)]
 pub enum Severity {
+    /// Good to know.
     Info,
+    /// Should be looked at.
     Warning,
+    /// Violates the policy.
     Critical,
 }
 
+/// What a finding is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(transform = plain_enum)]
 pub enum Category {
+    /// The share of an asset class.
     Allocation,
+    /// A limit of the policy.
     Constraint,
+    /// Missing or old data.
     DataQuality,
+    /// The policy itself.
     Policy,
 }
 
-/// A machine-readable finding. Messages never contain monetary amounts.
+/// A result of a check. The message never contains an amount of money.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Finding {
+    /// Stable code. `portfolio://schema/findings` lists all codes.
     pub code: String,
+    /// How serious the finding is.
     pub severity: Severity,
+    /// What the finding is about.
     pub category: Category,
+    /// Description of the finding.
     pub message: String,
+    /// Id of the affected position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_id: Option<String>,
+    /// The affected asset class.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_class: Option<String>,
+    /// More data. The fields depend on `code`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
 }
 
 impl Finding {
+    /// Creates a finding that is not about a specific position or asset class.
     pub fn new(code: &str, severity: Severity, category: Category, message: String) -> Self {
         Self {
             code: code.to_string(),
@@ -140,23 +184,28 @@ impl Finding {
         }
     }
 
+    /// Sets the affected position.
     pub fn position(mut self, id: Option<&str>) -> Self {
         self.position_id = id.map(String::from);
         self
     }
 
+    /// Sets the affected asset class.
     pub fn class(mut self, class: &str) -> Self {
         self.asset_class = Some(class.to_string());
         self
     }
 
+    /// Adds more data.
     pub fn detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
         self
     }
 }
 
-/// Every finding code the server can emit (`portfolio://schema/findings`).
+/// All finding codes, each with its category, default severity and description.
+///
+/// Clients can read this list as the resource `portfolio://schema/findings`.
 pub const FINDING_CODES: &[(&str, &str, &str, &str)] = &[
     (
         "allocation_out_of_band",
@@ -352,14 +401,18 @@ pub const FINDING_CODES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-/// A structured tool error (`isError: true`). Never carries monetary values.
+/// An error that a tool returns to the client. It never contains an amount of
+/// money.
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolError {
+    /// The stable code of the error.
     pub code: &'static str,
+    /// A description of the error.
     pub message: String,
 }
 
 impl ToolError {
+    /// Creates an error.
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -367,11 +420,12 @@ impl ToolError {
         }
     }
 
+    /// Creates an error with the code `invalid_argument`.
     pub fn invalid(message: impl Into<String>) -> Self {
         Self::new("invalid_argument", message)
     }
 
-    /// The `isError: true` tool result carrying this error as JSON text.
+    /// Converts the error to a tool response with `isError: true`.
     pub fn into_response(self) -> rmcp::model::CallToolResponse {
         let body = serde_json::json!({ "error": { "code": self.code, "message": self.message } });
         rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(body.to_string())])
@@ -387,420 +441,530 @@ impl rmcp::handler::server::tool::IntoCallToolResult for ToolError {
 
 // ---------------------------------------------------------------- inputs
 
+/// Order of the positions.
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[schemars(transform = plain_enum)]
 pub enum SortBy {
+    /// Largest value first.
     #[default]
     Value,
+    /// By name.
     Name,
+    /// Largest profit first.
     Pnl,
+    /// Largest gain of the day first.
     DayChange,
 }
 
+/// Input of `get_positions`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetPositionsInput {
-    /// Portfolio id from list_portfolios (defaults to the served portfolio).
+    /// Portfolio id from `list_portfolios`. Optional, because the server has
+    /// one portfolio.
     pub portfolio_id: Option<String>,
-    /// Only positions of this asset class (case-insensitive).
+    /// Only return this asset class. Upper and lower case do not matter.
     pub asset_class: Option<String>,
-    /// Include manually valued positions (no ticker, not cash). Default true.
+    /// Include positions without a ticker that are not cash. Default true.
     pub include_manual: Option<bool>,
-    /// Re-fetch quotes instead of using the 60 s cache. Default false.
+    /// Load new prices instead of reusing those from the last minute. Default
+    /// false.
     pub refresh: Option<bool>,
-    /// Sort order. Default value (descending).
+    /// Order of the positions. Default `value`.
     pub sort_by: Option<SortBy>,
 }
 
+/// Input of `get_allocation`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetAllocationInput {
+    /// Portfolio id from `list_portfolios`.
     pub portfolio_id: Option<String>,
-    /// Include cash in the allocation base. Default true.
+    /// Include cash. Default true.
     pub include_cash: Option<bool>,
-    /// Include manually valued positions. Default true.
+    /// Include positions without a ticker that are not cash. Default true.
     pub include_manual: Option<bool>,
 }
 
+/// Input of `check_policy`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckPolicyInput {
+    /// Portfolio id from `list_portfolios`.
     pub portfolio_id: Option<String>,
-    /// Drop findings below this severity. Default info.
+    /// Leave out findings that are less serious. Default `info`.
     pub min_severity: Option<Severity>,
 }
 
+/// Kind of a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(transform = plain_enum)]
 pub enum TxType {
+    /// Purchase.
     Buy,
+    /// Sale.
     Sell,
-    /// Cash paid in. A cash position without recorded entries appears as
-    /// one opening deposit of its balance (`synthesized: true`), dated at the
-    /// earliest purchase date, else the data file's modification date.
+    /// Cash paid in. A cash position without recorded entries has one deposit
+    /// with its whole balance (`synthesized: true`).
     Deposit,
-    /// Cash paid out (negative cash entry).
+    /// Cash paid out.
     Withdrawal,
 }
 
+/// Input of `get_transactions`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetTransactionsInput {
+    /// Portfolio id from `list_portfolios`.
     pub portfolio_id: Option<String>,
-    /// Inclusive start date, YYYY-MM-DD.
+    /// First day, YYYY-MM-DD.
     pub from: Option<String>,
-    /// Inclusive end date, YYYY-MM-DD.
+    /// Last day, YYYY-MM-DD.
     pub to: Option<String>,
+    /// Only return transactions of this position.
     pub position_id: Option<String>,
-    /// Case-insensitive ticker filter.
+    /// Only return this ticker. Upper and lower case do not matter.
     pub ticker: Option<String>,
-    /// ISIN filter. Positions carry no ISIN yet, so a set value matches nothing.
+    /// Only return this ISIN. Positions have no ISIN yet, so nothing matches.
     pub isin: Option<String>,
+    /// Only return this asset class. Upper and lower case do not matter.
     pub asset_class: Option<String>,
+    /// Only return these kinds of transactions.
     pub types: Option<Vec<TxType>>,
-    /// Page size, 1..=500. Default 100.
+    /// Largest number of transactions to return, from 1 to 500. Default 100.
     #[schemars(range(min = 1, max = 500))]
     pub limit: Option<u32>,
-    /// Opaque cursor from a previous nextCursor.
+    /// Value of `nextCursor` from the previous response.
     pub cursor: Option<String>,
 }
 
+/// Input of `list_portfolios`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListPortfoliosInput {
-    /// Include local file paths. Default false.
+    /// Include the paths of local files. Default false.
     pub include_paths: Option<bool>,
 }
 
+/// Format of the portfolio summary.
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[schemars(transform = plain_enum)]
 pub enum ContextFormat {
+    /// Text.
     #[default]
     Markdown,
+    /// Structured data.
     Json,
 }
 
+/// Input of `get_context`.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetContextInput {
+    /// Portfolio id from `list_portfolios`.
     pub portfolio_id: Option<String>,
-    /// markdown (default) or json.
+    /// `markdown` (default) or `json`.
     pub format: Option<ContextFormat>,
 }
 
 // --------------------------------------------------------------- outputs
 
+/// A position with its current value.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PositionRow {
-    /// Stable `pos_…` id.
+    /// Stable id, which starts with `pos_`.
     pub id: String,
+    /// Name, or the ticker if there is no name.
     pub name: String,
+    /// Ticker symbol. Null for cash and manual positions.
     pub ticker: Option<String>,
-    /// Not tracked yet; always null.
+    /// Always null for now.
     pub isin: Option<String>,
+    /// Asset class, such as `Stocks`.
     pub asset_class: String,
-    /// cash | market | manual
+    /// `cash`, `market` (has a ticker) or `manual`.
     pub kind: String,
+    /// Number of units.
     pub quantity: f64,
-    /// Latest price in priceCurrency; null when unknown.
+    /// Latest price in `priceCurrency`. Null if not known.
     pub price: Option<f64>,
+    /// Currency of `price`.
     pub price_currency: Option<String>,
-    /// When the provider set `price` (RFC 3339); null when not reported.
+    /// Time of the price (RFC 3339). Null if not known.
     pub price_as_of: Option<String>,
-    /// Currency the holding is denominated in: the quote currency for market
-    /// positions (null when unknown), the base currency for cash and manual.
+    /// Currency of the position. For cash and manual positions, this is the
+    /// base currency.
     pub currency: Option<String>,
-    /// True when the price or its FX rate is older than the stale threshold.
+    /// True if the price or the exchange rate is too old.
     pub is_stale: bool,
-    /// live | cache | fixture | none
+    /// `live`, `cache`, `fixture` or `none`.
     pub price_source: String,
-    /// Base-currency units per unit of priceCurrency; null when no conversion applies.
+    /// Value of one unit of `priceCurrency` in the base currency. Null if no
+    /// conversion is needed.
     pub fx_rate: Option<f64>,
-    /// live | cache (a fresh cached price) | stale (older than --stale-after,
-    /// any source) | fx_unavailable (native price known,
-    /// no FX rate) | unavailable | manual | cash
+    /// `live`, `cache`, `stale`, `fx_unavailable` (there is a price but no
+    /// exchange rate), `unavailable`, `manual` or `cash`.
     pub price_status: String,
-    /// Value in the base currency; null when the price or FX rate is unavailable.
+    /// Value in the base currency. Null if the price or the exchange rate is
+    /// not known.
     pub value_base: Option<f64>,
+    /// Share of the total value. Null if the value of any position is not
+    /// known.
     pub weight_percent: Option<f64>,
+    /// Average purchase price per unit in `priceCurrency`.
     pub average_cost: Option<f64>,
-    /// Cost basis in the base currency; null for cash and when unknown.
+    /// Purchase cost in the base currency. Null for cash and if not known.
     pub invested: Option<f64>,
+    /// Unrealized profit or loss in the base currency.
     pub unrealized_pnl: Option<f64>,
+    /// Unrealized profit or loss in percent of `invested`.
     pub unrealized_pnl_percent: Option<f64>,
+    /// Change since the previous close, in `priceCurrency`.
     pub day_change_percent: Option<f64>,
+    /// Number of recorded purchases and sales.
     pub purchases_count: usize,
 }
 
+/// Output of `get_positions`. The totals cover the whole portfolio, even if the
+/// input filters the positions.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PositionsOutput {
+    /// Fields that every tool response has.
     #[serde(flatten)]
     pub meta: Meta,
-    /// Sum of the rounded per-position `valueBase` figures (then rounded once
-    /// more). Portfolio-wide: filters do not change it. Matches
-    /// `get_allocation.totalValue` (cash and manual included), snapshot
-    /// `totalBase`, `get_context` summary `totalValue` and `get_performance`
-    /// `endValue` for the same valuation.
+    /// Total value, including cash. The sum of all rounded `valueBase` figures.
     pub total_value: f64,
-    /// Sum of the rounded cash `valueBase` figures, rounded once more.
+    /// Value of all cash positions.
     pub cash_value: f64,
-    /// Portfolio-level cost basis (base currency) of the market and manual
-    /// positions, as in the CLI `balances` totals (a manual holding is valued
-    /// at its `Amount` against its purchases); cash has none. Positions without the input are left out (`pnlPartial`).
+    /// Purchase cost of all positions where it is known. Cash is not included.
     pub invested: Option<f64>,
-    /// Unrealized PnL of the same positions.
+    /// Unrealized profit or loss of the same positions.
     pub unrealized_pnl: Option<f64>,
+    /// Unrealized profit or loss in percent of `invested`.
     pub unrealized_pnl_percent: Option<f64>,
-    /// Today's PnL of the priced market positions vs. the previous close.
+    /// Change since the previous close of all positions with a ticker.
     pub day_pnl: Option<f64>,
-    /// True when invested/PnL leave out a market or manual position (no
-    /// price, FX or cost basis), or dayPnl a market position (no previous
-    /// close).
+    /// True if a position is missing from `invested`, `unrealizedPnl` or
+    /// `dayPnl`, because a price, an exchange rate or a purchase price is not
+    /// known.
     pub pnl_partial: bool,
+    /// The positions that match the input.
     pub positions: Vec<PositionRow>,
 }
 
+/// The policy that was used.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyRef {
+    /// Name of the policy.
     pub name: String,
-    /// Resource URI of the policy.
+    /// Address of the policy resource.
     pub source: String,
 }
 
+/// One asset class compared with its target.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ClassAllocation {
+    /// Name of the asset class.
     pub asset_class: String,
-    /// Sum of the rounded per-position values in the class, rounded once more.
-    /// Null when a position in the class has no price or FX rate (never a
-    /// partial sum). Percentages stay computed from the unrounded values.
+    /// Value in the base currency. Null if the value of any position in the
+    /// class is not known.
     pub value: Option<f64>,
-    /// Share of the total; null when the class value or the total is unknown
-    /// (any included position unpriced).
+    /// Share of the total. Null if the value of any position is not known.
     pub actual_percent: Option<f64>,
-    /// With unpriced positions: the lowest and highest possible share,
-    /// whatever the excluded positions are worth (0 up to their maximum
-    /// plausible value, see docs/mcp.md). Absent when the total is complete.
+    /// Smallest possible share if some values are not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_percent_min: Option<f64>,
+    /// Largest possible share if some values are not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_percent_max: Option<f64>,
+    /// Target share. Null without a target.
     pub target_percent: Option<f64>,
+    /// Allowed distance from the target, in percentage points.
     pub tolerance_percent: Option<f64>,
+    /// Smallest allowed share.
     pub band_low: Option<f64>,
+    /// Largest allowed share.
     pub band_high: Option<f64>,
-    /// actualPercent - targetPercent, in percentage points.
+    /// `actualPercent` minus `targetPercent`, in percentage points.
     pub drift_points: Option<f64>,
-    /// within_band | below_band | above_band | untargeted | unknown. With
-    /// unpriced positions a band status is only set when it holds for the
-    /// whole possible range; otherwise unknown.
+    /// `within_band`, `below_band`, `above_band`, `untargeted` or `unknown`. If
+    /// some values are not known, the status is only set if it is certain.
     pub status: String,
-    /// Base-currency amount to buy (positive) or sell (negative) to reach the
-    /// target; null when the class value or the total is unknown.
+    /// Amount to buy (positive) or sell (negative) to reach the target, in the
+    /// base currency. Null if a value is not known.
     pub amount_to_target: Option<f64>,
 }
 
+/// Output of `get_allocation`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocationOutput {
+    /// Fields that every tool response has.
     #[serde(flatten)]
     pub meta: Meta,
+    /// The policy that sets the targets. Null without one.
     pub policy: Option<PolicyRef>,
-    /// Sum of the rounded values of included positions, rounded once more.
-    /// Same cents as `get_positions.totalValue` when cash and manual positions
-    /// are included.
+    /// Value of all included positions.
     pub total_value: f64,
+    /// The asset classes, largest value first.
     pub classes: Vec<ClassAllocation>,
+    /// Asset classes in the portfolio that have no target.
     pub untargeted_classes: Vec<String>,
+    /// Asset classes with a target that are not in the portfolio.
     pub missing_classes: Vec<String>,
-    /// Ids of positions without a base value; drift and percentages cover the
-    /// priced part only.
+    /// Ids of the positions whose value is not known. They are not part of any
+    /// share.
     pub excluded_positions: Vec<String>,
-    /// Excluded positions' estimated share (percent of priced total plus
-    /// their estimate); null when one of them has no estimate.
+    /// Estimated share of those positions in percent. Null if there is no
+    /// estimate.
     pub excluded_value_share: Option<f64>,
-    /// last_price (last cached price, any age) | cost_basis (at least one
-    /// position fell back to cost basis); null without a share.
+    /// What the estimate uses: `last_price`, `cost_basis` or
+    /// `cost_basis_assumed_base` (purchase cost with an unknown currency). Null
+    /// without an estimate.
     pub excluded_value_basis: Option<String>,
 }
 
+/// Result of checking one limit of the policy.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ConstraintCheckRow {
+    /// Code of the limit, as in `findings`.
     pub code: String,
+    /// Largest allowed share.
     pub limit_percent: Option<f64>,
-    /// Null when judged on a partial total; see the min/max range then.
+    /// Current share. Null if some values are not known.
     pub actual_percent: Option<f64>,
+    /// Smallest possible share if some values are not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_percent_min: Option<f64>,
+    /// Largest possible share if some values are not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual_percent_max: Option<f64>,
+    /// Smallest allowed amount.
     pub limit_amount: Option<f64>,
+    /// Current amount.
     pub actual_amount: Option<f64>,
+    /// Id of the checked position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position_id: Option<String>,
+    /// The checked asset class.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_class: Option<String>,
+    /// True if the portfolio respects the limit.
     pub passed: bool,
 }
 
+/// Number of findings by severity.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct SeverityCounts {
+    /// Number of findings with the severity `info`.
     pub info: usize,
+    /// Number of findings with the severity `warning`.
     pub warning: usize,
+    /// Number of findings with the severity `critical`.
     pub critical: usize,
 }
 
+/// Output of `check_policy`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyCheckOutput {
+    /// Fields that every tool response has.
     #[serde(flatten)]
     pub meta: Meta,
+    /// Name of the policy. Null without one.
     pub policy_name: Option<String>,
-    /// ok | warnings | breach: same as `policyStatus` (kept for clients).
+    /// `ok`, `warnings` or `breach`. Same as `policyStatus`, for older clients.
     pub status: String,
-    /// ok | warnings | breaches, from the policy findings only. Data quality
-    /// is reported separately in `dataStatus`, `dataQuality` and `warnings`.
+    /// `ok`, `warnings` or `breaches`. Only depends on policy findings. See
+    /// `dataStatus` for problems with the data.
     pub policy_status: String,
-    /// Critical findings only (hard limits exceeded, allocation far outside
-    /// its band, invalid policy), deduplicated. Warning-severity findings are
-    /// in the top-level `warnings`, next to the data-quality warnings.
+    /// All findings with the severity `critical`.
     pub breaches: Vec<Finding>,
-    /// Every policy finding at or above `minSeverity`.
+    /// All policy findings that match `minSeverity`.
     pub findings: Vec<Finding>,
+    /// Result for each limit of the policy.
     pub constraint_checks: Vec<ConstraintCheckRow>,
-    /// Counts of `findings` (policy only; data-quality items excluded).
+    /// Number of policy findings by severity.
     pub counts: SeverityCounts,
-    /// Cash vs. the policy's minimum cash amount (base currency).
+    /// Cash compared with the minimum in the policy.
     pub cash_buffer: crate::context::CashBuffer,
 }
 
+/// A purchase, sale, deposit or withdrawal.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Transaction {
-    /// `tx_<positionId>_<index>`
+    /// Id of the transaction.
     pub id: String,
-    /// YYYY-MM-DD, null when the purchase has no date.
+    /// Date, YYYY-MM-DD. Null if none was recorded.
     pub date: Option<String>,
-    /// True for an opening deposit synthesized from a cash balance without
-    /// entries (its date is inferred, not recorded).
+    /// True for a deposit that stands for the balance of a cash position
+    /// without entries. Its date is not recorded.
     pub synthesized: bool,
-    /// Where a synthesized date comes from: earliest_purchase | file_mtime
-    /// (omitted for recorded transactions and when no date is known).
+    /// Where the date of such a deposit comes from: `earliest_purchase` or
+    /// `file_mtime` (last change of the file).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date_source: Option<String>,
+    /// Kind of the transaction.
     #[serde(rename = "type")]
     pub tx_type: TxType,
+    /// Id of the position.
     pub position_id: String,
+    /// Ticker symbol of the position.
     pub ticker: Option<String>,
+    /// Asset class of the position.
     pub asset_class: String,
-    /// Absolute quantity.
+    /// Number of units. Always positive.
     pub quantity: f64,
+    /// Price per unit in `currency`. Null if not known.
     pub price: Option<f64>,
-    /// recorded | historic_close | missing | cash (deposits)
+    /// `recorded`, `historic_close` (closing price of that day), `cash` or
+    /// `missing`.
     pub price_source: String,
-    /// Recorded fees; 0 when the purchase records none (the same 0 that
-    /// `amount` uses), also for a synthesized opening deposit.
+    /// Fees. 0 if none were recorded.
     pub fees: Option<f64>,
-    /// quantity * price (+ fees for buys, - fees for sells) in `currency`;
-    /// null when the price is missing.
+    /// Quantity times price in `currency`. Fees are added for a purchase and
+    /// subtracted for a sale.
     pub amount: Option<f64>,
+    /// Currency of `price` and `amount`.
     pub currency: Option<String>,
-    /// `amount` in the base currency; null when currency differs (no historic FX).
+    /// `amount` in the base currency. Null for a foreign currency, because past
+    /// exchange rates are not known.
     pub amount_base: Option<f64>,
 }
 
+/// Totals of all matching transactions, in the base currency. An amount is null
+/// if any part of it is not known.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionTotals {
+    /// Number of transactions.
     pub count: usize,
-    /// Null when any matching buy has an unknown base amount.
+    /// Total of all purchases.
     pub buy_amount_base: Option<f64>,
+    /// Total of all sales.
     pub sell_amount_base: Option<f64>,
+    /// Total of all deposits.
     pub deposit_amount_base: Option<f64>,
+    /// Total of all withdrawals.
     pub withdrawal_amount_base: Option<f64>,
 }
 
+/// Output of `get_transactions`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TransactionsOutput {
+    /// Fields that every tool response has.
     #[serde(flatten)]
     pub meta: Meta,
-    /// Always synthesized_from_purchases until a ledger exists.
+    /// Always `synthesized_from_purchases` for now.
     pub source: String,
+    /// One page of transactions, oldest first.
     pub transactions: Vec<Transaction>,
-    /// Totals over all matching transactions (not just this page).
+    /// Totals of all matching transactions, not only of this page.
     pub totals: TransactionTotals,
-    /// Matching transactions with an amount but no base amount (no historic
-    /// FX rate). `complete` covers current values only and ignores these.
+    /// Number of transactions whose amount in the base currency is not known.
+    /// They do not affect `complete`.
     pub fx_historic_missing: usize,
+    /// Pass this as `cursor` to get the next page. Null on the last page.
     pub next_cursor: Option<String>,
 }
 
+/// A portfolio that the server can read.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PortfolioEntry {
+    /// Id for `portfolioId`.
     pub id: String,
+    /// Name of the file or the workspace directory.
     pub label: String,
-    /// simple | workspace
+    /// `simple` (single file) or `workspace`.
     pub mode: String,
+    /// True if the file is encrypted.
     pub encrypted: bool,
+    /// True if there is a policy.
     pub has_policy: bool,
+    /// True if this portfolio is used without a `portfolioId`.
     pub is_default: bool,
-    /// Where quotes come from: yahoo | offline | fixture.
+    /// `yahoo`, `offline` or `fixture`.
     pub quote_source: String,
-    /// complete | partial | stale. `get_performance` may also report
-    /// `insufficient_history`; this field does not.
+    /// `complete`, `partial` or `stale`.
     pub data_status: String,
+    /// Path of the file, only with `includePaths`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
+/// Output of `list_portfolios`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PortfoliosOutput {
+    /// Version of the output format.
     pub schema_version: u32,
+    /// Time of the response (RFC 3339).
     pub as_of: String,
+    /// All portfolios of this server.
     pub portfolios: Vec<PortfolioEntry>,
 }
 
+/// Output of `get_context`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextOutput {
+    /// Fields that every tool response has.
     #[serde(flatten)]
     pub meta: Meta,
+    /// The requested format.
     pub format: String,
+    /// The summary as text, if `format` is `markdown`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub markdown: Option<String>,
+    /// The summary as structured data, if `format` is `json`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<Value>,
 }
 
+/// Time range of a performance report.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(transform = plain_enum)]
 pub enum Period {
+    /// Today.
     #[default]
     Day,
+    /// The last 7 days.
     Week,
+    /// The last 30 days.
     Month,
+    /// Since the start of the month.
     Mtd,
+    /// Since the start of the year.
     Ytd,
+    /// The last year.
     #[serde(rename = "1y")]
     OneYear,
+    /// Since the first snapshot.
     SinceInception,
+    /// The range from `from` to `to`.
     Custom,
 }
 
 impl Period {
+    /// All values as text, for error messages.
     pub const ALLOWED: &'static str = "day, week, month, mtd, ytd, 1y, since_inception, custom";
 }
 
-/// `period`: missing or null is `day`. Anything that is not one of the
-/// allowed strings (also a number or an object) is an error listing them,
-/// instead of serde's "invalid type" or "unknown variant".
+/// Reads a [`Period`]. A missing value or null means [`Period::Day`].
+///
+/// For all other values, the error lists the allowed ones.
 fn deserialize_period<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Period, D::Error> {
@@ -815,127 +979,142 @@ fn deserialize_period<'de, D: serde::Deserializer<'de>>(
     }
 }
 
+/// How to split a performance report.
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+#[schemars(transform = plain_enum)]
 pub enum GroupBy {
+    /// Do not split it.
     #[default]
     None,
+    /// One row for each asset class.
     AssetClass,
+    /// One row for each position.
     Position,
 }
 
+/// Input of `get_performance`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetPerformanceInput {
+    /// Portfolio id from `list_portfolios`.
     pub portfolio_id: Option<String>,
-    /// day (the default) | week (last 7 days) | month (last 30 days) | mtd |
-    /// ytd | 1y | since_inception | custom (needs from and to).
+    /// Time range. Default `day`. `custom` needs `from` and `to`.
     #[serde(default, deserialize_with = "deserialize_period")]
     #[schemars(with = "Option<Period>")]
     pub period: Period,
-    /// YYYY-MM-DD, first day of the period (custom only).
+    /// First day, YYYY-MM-DD. Only for `custom`.
     pub from: Option<String>,
-    /// YYYY-MM-DD, last day of the period (custom only).
+    /// Last day, YYYY-MM-DD. Only for `custom`.
     pub to: Option<String>,
-    /// none (default) | assetClass | position
+    /// Split the result by asset class or position. Default `none`.
     pub group_by: Option<GroupBy>,
-    /// Maximum age in days of the start snapshot before `from` (default by
-    /// period: day/week 3, month/mtd 5, ytd/1y 10; custom by length).
+    /// Largest allowed distance in days between the start of the period and the
+    /// snapshot before it. Default 3 for `day` and `week`, 5 for `month` and
+    /// `mtd`, 10 for `ytd` and `1y`. For `custom`, it depends on the length.
     pub max_start_age_days: Option<u32>,
 }
 
+/// Which snapshots a performance report is based on.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DataCoverage {
-    /// Valuation points in the reported `[from, to]`, the same count for every
-    /// period: stored snapshots in that window inclusive (the base snapshot
-    /// counts when `from` is its date), plus today's live valuation once when
-    /// `to` is today and no snapshot is stored for that date. Without a base
-    /// point the window is the period's requested `[from, to]`.
+    /// Number of days from `from` to `to` with a known total value. Today
+    /// counts if the period ends today.
     pub snapshot_days: usize,
-    /// Calendar days in the reported `[from, to]` that are not a valuation
-    /// point (`snapshotDays`).
+    /// Number of days from `from` to `to` without one.
     pub missing_days: i64,
-    /// Always false: reconstruction from historic closes is not implemented.
+    /// Always false for now. Missing days are not filled in from past prices.
     pub reconstructed: bool,
-    /// Date of the valuation used as the start. When set, equals `from`.
-    /// Null when no snapshot was recent enough before the requested start.
+    /// Date of the snapshot at the start. Null if there is none that is recent
+    /// enough.
     pub start_point_date: Option<String>,
-    /// Date of the valuation used as the end.
+    /// Date of the snapshot at the end.
     pub end_point_date: Option<String>,
-    /// The end is today's live valuation rather than a stored snapshot.
+    /// True if the end is the current value and not a snapshot.
     pub end_is_live: bool,
-    /// Unreadable lines skipped in snapshots.jsonl.
+    /// Number of lines in the snapshot file that could not be used.
     pub skipped_lines: usize,
 }
 
+/// Performance of one asset class or position, in the base currency.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceBreakdown {
+    /// Name of the asset class or id of the position.
     pub key: String,
-    /// Position name and ticker (`groupBy: position`; absent for a position
-    /// no longer in the data file).
+    /// Name of the position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Ticker symbol of the position.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ticker: Option<String>,
+    /// Value at the start.
     pub start_value: f64,
+    /// Value at the end.
     pub end_value: f64,
+    /// `endValue` minus `startValue`.
     pub change: f64,
+    /// Money that was added minus money that was taken out. The sum of
+    /// `internalTransfers`, `externalFlows` and `externalUnknown`.
     pub net_contributions: f64,
+    /// Change caused by prices and exchange rates.
     pub market_effect: f64,
+    /// Change of values that the user sets by hand.
     pub manual_revaluation: f64,
-    /// `netContributions = internalTransfers + externalFlows +
-    /// externalUnknown`. Internal: moved between tracked positions (a buy
-    /// paid from tracked cash counts here for both classes).
+    /// Money moved between positions, for example cash that was used for a
+    /// purchase.
     pub internal_transfers: f64,
-    /// Entered or left the portfolio (a deposit, or a buy not paid from
-    /// tracked cash).
+    /// Money that entered or left the portfolio.
     pub external_flows: f64,
-    /// Positions that appeared or vanished without a transaction.
+    /// Changes without a matching transaction, for example a position that
+    /// disappeared.
     pub external_unknown: f64,
 }
 
-/// Period performance. `dataStatus` is `complete`, `partial`, `stale`, or
-/// (only on this tool) `insufficient_history` when there is no usable start
-/// snapshot: `method` is `none`, `startValue` is null and `complete` is false.
-/// Other tools never report `insufficient_history`.
+/// Output of `get_performance`. Amounts are in the base currency and null if
+/// they are not known. `change` is the sum of `netContributions`,
+/// `marketEffect`, `incomeEffect` and `manualRevaluation`.
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct PerformanceOutput {
+    /// Fields that every tool response has.
     #[serde(flatten)]
     pub meta: Meta,
+    /// The requested period.
     pub period: String,
-    /// First day of the reported window. When a start snapshot is used, this
-    /// is that snapshot's date (`dataCoverage.startPointDate`); otherwise the
-    /// period's requested start. Always `from <= to`. The start lookup and the
-    /// transaction window stay on the requested period, not this date.
+    /// First day of the report. This is the date of the snapshot at the start,
+    /// or the requested first day if there is no such snapshot.
     pub from: String,
-    /// Last day of the period (today, or `to` for a past custom range).
+    /// Last day of the report.
     pub to: String,
+    /// Value at the start.
     pub start_value: Option<f64>,
+    /// Value at the end.
     pub end_value: Option<f64>,
+    /// `endValue` minus `startValue`.
     pub change: Option<f64>,
-    /// Buys − sells of securities and manual positions dated in the period,
-    /// plus the change in cash balances.
+    /// Purchases minus sales, plus the change of all cash balances.
     pub net_contributions: Option<f64>,
-    /// Price and FX effect on market positions.
+    /// Change caused by prices and exchange rates.
     pub market_effect: Option<f64>,
-    /// 0 until a dividend/interest ledger exists (they show up in cash, i.e.
-    /// in netContributions).
+    /// Always 0 for now. Dividends and interest are part of `netContributions`.
     pub income_effect: Option<f64>,
+    /// Change of values that the user sets by hand.
     pub manual_revaluation: Option<f64>,
-    /// Not separated yet (included in marketEffect); always null.
+    /// Always null for now. Exchange rates are part of `marketEffect`.
     pub fx_effect: Option<f64>,
+    /// Time-weighted return. Money that was added or taken out does not affect
+    /// it.
     pub twr_percent: Option<f64>,
-    /// Not computed in phase 2; always null.
+    /// Always null for now.
     pub mwr_percent: Option<f64>,
-    /// daily_twr | modified_dietz | none. `none` with a null `startValue` on
-    /// the insufficient-history path sets `dataStatus` to `insufficient_history`.
-    /// A partial valuation (missing price or FX, or a base-currency change)
-    /// also leaves `method` as `none` but keeps `dataStatus` `partial`.
+    /// How `twrPercent` was calculated: `daily_twr` (a snapshot for every day),
+    /// `modified_dietz` (an approximation) or `none`.
     pub method: String,
+    /// Which snapshots the report is based on.
     pub data_coverage: DataCoverage,
+    /// Rows for `groupBy`. Empty without it.
     pub breakdown: Vec<PerformanceBreakdown>,
 }
 
@@ -943,6 +1122,18 @@ pub struct PerformanceOutput {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// Documented variants must not turn the schema into a `oneOf`.
+    #[test]
+    fn enum_schemas_are_plain_lists() {
+        let schema = schemars::schema_for!(Severity);
+        assert_eq!(
+            schema.get("enum"),
+            Some(&serde_json::json!(["info", "warning", "critical"]))
+        );
+        assert_eq!(schema.get("type"), Some(&serde_json::json!("string")));
+        assert_eq!(schema.get("oneOf"), None);
+    }
 
     #[test]
     fn period_allowed_lists_every_variant_and_defaults_to_day() {
@@ -980,7 +1171,7 @@ mod tests {
         assert_eq!(rounded, vec![1.38, 1.38]);
         assert_eq!(money(parts.into_iter().sum::<Decimal>()), 2.75);
         assert_eq!(sum_money(rounded), 2.76);
-        // The sum of already-rounded cents can carry binary noise; round once more.
+        // The sum of already-rounded cents can carry binary noise. Round once more.
         assert_eq!(sum_money([0.1, 0.2]), 0.3);
     }
 }

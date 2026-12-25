@@ -1,4 +1,4 @@
-//! Where the TUI gets live data from.
+//! The interface for prices in the terminal UI.
 
 use std::future::Future;
 
@@ -7,21 +7,22 @@ use chrono::{DateTime, Utc};
 use super::NetworkStatus;
 use crate::portfolio::Portfolio;
 
-/// Live quotes and price history for the TUI.
+/// Loads current and past prices.
 ///
-/// The real implementation (`live_io::ConfiguredLive`) uses the configured
-/// quote provider and Yahoo; tests inject fixture data.
+/// The real implementation is `live_io::ConfiguredLive`. Tests use fixed
+/// prices.
 pub(crate) trait LiveData: Send + Sync + 'static {
-    /// The portfolio in `positions_str` valued with the latest quotes.
+    /// Returns the portfolio in `positions_str` with its latest prices.
     fn portfolio(
         &self,
         positions_str: String,
     ) -> impl Future<Output = (Portfolio, NetworkStatus)> + Send;
 
-    /// Whether [`Self::history`] may be called at all.
+    /// Returns `true` if [`LiveData::history`] may be called.
     fn fetches_history(&self) -> bool;
 
-    /// Daily closes of `ticker` from `start` to `end`, oldest first.
+    /// Returns the closing prices of `ticker` from `start` to `end`, oldest
+    /// first.
     fn history(
         &self,
         ticker: &str,

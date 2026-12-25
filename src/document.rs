@@ -1,29 +1,40 @@
-//! Shared helper for writing dated Markdown documents (decision records,
-//! weekly reports) with a same-day overwrite guard.
+//! Dated Markdown files, such as decision records and weekly reports.
 //!
-//! Both the CLI handlers (`commands::decision`, `commands::report`)
-//! and [`crate::state::AppState`] (consumed by the HTTP API and external
-//! GUIs) go through [`write_dated_document`] so the overwrite guard and
-//! dry-run semantics can never drift between the two call sites.
+//! The command line and [`AppState`](crate::AppState) both use
+//! [`write_dated_document`]. This way, they treat existing files and dry runs
+//! the same.
 
 use chrono::Local;
 use eyre::{bail, Result, WrapErr};
 use std::path::{Path, PathBuf};
 
-/// Title of a decision record drafted without one.
+/// The title of a decision record if the user does not give one.
 pub const DEFAULT_DECISION_TITLE: &str = "Portfolio Rebalance Review";
 
-/// Today's local date as `YYYY-MM-DD`, the prefix of every dated document.
+/// Returns the local date as `YYYY-MM-DD`.
 pub fn today() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// `<dir>/portfolio/reports/<date>-weekly.md`.
+/// Returns the path of the weekly report for `date` in the workspace `dir`.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::document::weekly_report_path;
+/// use std::path::Path;
+///
+/// let path = weekly_report_path(Path::new("finance"), "2026-01-31");
+/// assert_eq!(path, Path::new("finance/portfolio/reports/2026-01-31-weekly.md"));
+/// ```
 pub fn weekly_report_path(dir: &Path, date: &str) -> PathBuf {
     dir.join(format!("portfolio/reports/{date}-weekly.md"))
 }
 
-/// `<dir>/portfolio/decisions/<today>-<slug>.md` for a decision titled `title`.
+/// Returns the path of a new decision record in the workspace `dir`.
+///
+/// The file name contains the current date and the title in lowercase, with
+/// dashes instead of spaces.
 pub fn decision_path(dir: &Path, title: &str) -> PathBuf {
     let slug = title
         .to_lowercase()
@@ -32,13 +43,19 @@ pub fn decision_path(dir: &Path, title: &str) -> PathBuf {
     dir.join(format!("portfolio/decisions/{}-{slug}.md", today()))
 }
 
-/// Write `content` to `file_path`, refusing to clobber an existing file.
+/// Writes `content` to a new file at `file_path`.
 ///
-/// A dry-run only previews `content`; it never writes to disk and must
-/// never trip the overwrite guard, so a subsequent real run against the
-/// same file still succeeds. A real (non-dry-run) write refuses to
-/// overwrite an existing file — `kind` (e.g. `"decision record"`) and
-/// `hint` (e.g. `"Use a different title."`) build a helpful error message.
+/// Missing directories are created. If `dry_run` is `true`, the function does
+/// nothing and always succeeds.
+///
+/// `kind` and `hint` are only used in error messages. `kind` names the
+/// document, for example `decision record`. `hint` tells the user what to do if
+/// the file exists, for example `Use a different title.`
+///
+/// # Errors
+///
+/// Returns an error if the file already exists or cannot be written. An
+/// existing file is never replaced.
 pub fn write_dated_document(
     file_path: &Path,
     content: &str,

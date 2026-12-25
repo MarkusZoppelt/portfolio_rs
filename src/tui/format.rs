@@ -1,6 +1,6 @@
-//! Number and currency formatting for the TUI.
+//! Text for numbers and amounts in the terminal UI.
 
-/// Insert a `,` every three digits from the right of `digits`.
+/// Adds a comma between every three digits, starting from the right.
 fn group_thousands(digits: &str) -> String {
     digits
         .chars()
@@ -15,11 +15,12 @@ fn group_thousands(digits: &str) -> String {
         .collect()
 }
 
-/// `value` as a whole number with thousands separators.
+/// Returns a whole number with commas.
 fn format_whole(value: f64) -> String {
     group_thousands(&format!("{}", value as i64))
 }
 
+/// Returns an amount with its currency, such as `1,234.50 €`.
 pub(super) fn format_currency(value: f64, currency: &str) -> String {
     let formatted_number = if value >= 1000.0 {
         format_with_commas(value)
@@ -39,7 +40,7 @@ pub(super) fn format_currency(value: f64, currency: &str) -> String {
     }
 }
 
-/// The total shown in big text on the overview tab.
+/// Returns the total value for the large text on the first tab.
 pub(super) fn format_big_value(value: f64, currency: &str) -> String {
     match currency {
         "USD" | "CAD" | "AUD" | "HKD" | "SGD" => format!("${}", format_with_commas(value)),
@@ -49,6 +50,7 @@ pub(super) fn format_big_value(value: f64, currency: &str) -> String {
     }
 }
 
+/// Returns a number with commas and two decimal places.
 pub(super) fn format_with_commas(value: f64) -> String {
     let formatted = format!("{value:.2}");
     // `{:.2}` always yields `<integer>.<two digits>`.
@@ -56,6 +58,7 @@ pub(super) fn format_with_commas(value: f64) -> String {
     format!("{}.{decimal_part}", group_thousands(integer_part))
 }
 
+/// Returns a quantity. Smaller numbers have more decimal places.
 pub(super) fn format_amount(amount: f64) -> String {
     if amount.fract() == 0.0 {
         format!("{amount:.0}")

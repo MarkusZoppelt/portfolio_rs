@@ -1,20 +1,40 @@
-//! portfolio_rs — local-first portfolio management for humans and AI agents.
+//! Local-first portfolio management for humans and AI agents.
 //!
-//! This crate is both a binary (CLI + TUI) and a library. The library layer
-//! powers the CLI, the HTTP API server, and external GUIs (e.g. a Tauri app).
+//! This crate is both a command-line program and a library. The command line,
+//! the terminal UI, the HTTP API and external GUIs all use the same library
+//! code.
 //!
-//! # Entry points
+//! # Where to start
 //!
-//! - [`state::AppState`]: embedding-friendly facade used by GUIs and the
-//!   HTTP API — load portfolios/workspaces/policies, CRUD positions, and run
-//!   analyses (context, review, simulate, doctor, validate, reports).
-//! - [`api`]: the local Axum HTTP server (`portfolio_rs api`).
-//! - [`cli`]: clap command definitions and dispatch for the binary.
-//! - Domain modules: [`portfolio`], [`position`], [`policy`], [`review`],
-//!   [`simulate`], [`context`], [`doctor`], [`validate`], [`workspace`].
+//! - [`AppState`] is the best entry point for an application. It loads a
+//!   portfolio, changes positions and runs every analysis.
+//! - [`api`] serves the same data over a local HTTP server.
+//! - [`mcp`] serves it to AI agents over the Model Context Protocol.
+//! - [`Portfolio`] and [`PortfolioPosition`] hold the data and calculate
+//!   values.
+//! - [`Policy`], [`Review`] and [`simulate_rebalance`] compare a portfolio with
+//!   an investment policy.
 //!
-//! All DTOs in [`state`] serialize as camelCase JSON for direct consumption
-//! by web frontends.
+//! # Examples
+//!
+//! Load a portfolio file and read its total value:
+//!
+//! ```no_run
+//! use portfolio_rs::AppState;
+//!
+//! async fn print_total() -> eyre::Result<()> {
+//!     let state = AppState::new("EUR".to_string());
+//!     state.load_file("positions.json").await?;
+//!     let summary = state.portfolio_summary().await;
+//!     println!("{:.2} EUR", summary.total_value);
+//!     Ok(())
+//! }
+//! ```
+//!
+//! # Privacy
+//!
+//! Quote requests contain only ticker and currency symbols. Names, quantities
+//! and values stay on your machine.
 
 use eyre::{Result, WrapErr};
 
@@ -65,17 +85,33 @@ pub use state::AppState;
 pub use tui::NetworkStatus;
 pub use validate::ValidationReport;
 
-/// Load the application configuration.
+/// Loads the application configuration.
+///
+/// Creates the file with default values if it does not exist.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, parsed or created.
 pub fn load_config() -> Result<AppConfig> {
     AppConfig::load()
 }
 
-/// Returns the path to the configuration file.
+/// Returns the path of the configuration file.
+///
+/// # Errors
+///
+/// Returns an error if the path cannot be determined or is not valid UTF-8.
 pub fn config_path() -> Result<String> {
     AppConfig::path()
 }
 
-/// Serialize a list of positions to pretty-printed JSON.
+/// Converts positions to formatted JSON, as stored in a portfolio file.
+///
+/// Use [`position::positions_from_str`] to read them back.
+///
+/// # Errors
+///
+/// Returns an error if the positions cannot be serialized.
 pub fn positions_to_string(positions: &[PortfolioPosition]) -> Result<String> {
     serde_json::to_string_pretty(positions).wrap_err("failed to serialize positions")
 }
