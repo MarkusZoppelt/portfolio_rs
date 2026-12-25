@@ -264,8 +264,13 @@ impl Policy {
     pub fn get_allocation(&self, asset_class: &str) -> Option<&AllocationTarget> {
         self.allocations
             .iter()
-            .find(|a| a.asset_class.eq_ignore_ascii_case(asset_class))
+            .find(|a| is_same_asset_class(&a.asset_class, asset_class))
     }
+}
+
+/// Compare the names of two asset classes, ignoring case in any language.
+pub(crate) fn is_same_asset_class(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 impl std::str::FromStr for Policy {

@@ -3,6 +3,7 @@
 use super::dto::*;
 use super::performance as perf;
 use super::{analytics, snapshots, ServedPortfolio};
+use crate::policy::is_same_asset_class;
 use crate::portfolio::Portfolio;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, SecondsFormat};
 use rmcp::{
@@ -232,7 +233,7 @@ impl PortfolioServer {
         if let Some(policy) = self.served.state.policy().await {
             known.extend(policy.allocations.iter().map(|a| a.asset_class.clone()));
         }
-        if known.iter().any(|k| k.eq_ignore_ascii_case(class)) {
+        if known.iter().any(|k| is_same_asset_class(k, class)) {
             return Ok(());
         }
         known.sort();
@@ -598,7 +599,7 @@ impl PortfolioServer {
                 input
                     .asset_class
                     .as_ref()
-                    .is_none_or(|c| t.asset_class.eq_ignore_ascii_case(c))
+                    .is_none_or(|c| is_same_asset_class(&t.asset_class, c))
             })
             .filter(|t| {
                 input

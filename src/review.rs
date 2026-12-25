@@ -125,11 +125,7 @@ impl Review {
 
         // Check for asset classes in portfolio but not in policy
         for (asset_class, actual_percent) in &actual_allocation {
-            if !policy
-                .allocations
-                .iter()
-                .any(|a| a.asset_class.eq_ignore_ascii_case(asset_class))
-            {
+            if policy.get_allocation(asset_class).is_none() {
                 findings.push(Finding {
                     severity: Severity::Warning,
                     category: "Unknown Asset Class".to_string(),
