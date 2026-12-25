@@ -3,7 +3,7 @@ use std::sync::Arc;
 use clap::ArgMatches;
 use eyre::Result;
 
-use crate::cli::{get_arg_value, parse_tab};
+use crate::cli::{arg_value, parse_tab};
 use crate::commands::{defaulted_arg, load_live_portfolio, resolve_portfolio_file};
 use crate::context::{ContextOutputFormat, PortfolioContext};
 use crate::services::persistence::store_balance_in_db;
@@ -82,7 +82,7 @@ pub async fn prepare_tui<P: QuoteProvider>(
     base_currency: &str,
 ) -> Result<TuiLaunch> {
     let filename = resolve_portfolio_file(matches, cfg);
-    let tab = parse_tab(get_arg_value(Some(matches), "tab"));
+    let tab = parse_tab(arg_value(Some(matches), "tab"));
 
     let positions_str = crate::commands::load_positions_checked(&filename)?;
     let (mut portfolio, _network_status) =
@@ -127,15 +127,10 @@ mod tests {
         assert_eq!(t.currency, "USD");
         assert_eq!(t.tab, Some(Tab::Balances));
         assert_eq!(t.positions_str, std::fs::read_to_string(EXAMPLE).unwrap());
-        let values: Vec<f64> = t
-            .portfolio
-            .positions
-            .iter()
-            .map(|p| p.get_balance())
-            .collect();
+        let values: Vec<f64> = t.portfolio.positions.iter().map(|p| p.balance()).collect();
         assert!(values.windows(2).all(|w| w[0] >= w[1]), "{values:?}");
         // Same total as `portfolio_rs balances` with these fixture quotes.
-        assert!((t.portfolio.get_total_value() - 97208.0).abs() < 0.01);
+        assert!((t.portfolio.total_value() - 97208.0).abs() < 0.01);
     }
 
     #[tokio::test]

@@ -63,7 +63,7 @@ fn restrict_permissions(_dir: &Path) {}
 
 pub fn store_balance_in_db(portfolio: &Portfolio) -> Result<()> {
     let db = open_db()?;
-    let curr_value = portfolio.get_total_value();
+    let curr_value = portfolio.total_value();
     let curr_time = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
     let context = format!("failed to insert balance into database at {curr_time}");

@@ -152,8 +152,8 @@ impl App {
         // Use a small threshold to avoid noise from tiny changes
         let threshold = 0.01; // 1 cent threshold
         for position in &portfolio.positions {
-            let name = position.get_name().to_string();
-            let current_value = position.get_balance();
+            let name = position.display_name().to_string();
+            let current_value = position.balance();
 
             let trend = match self.previous_values.get(&name) {
                 Some(&previous) if current_value > previous + threshold => Trend::Up,
@@ -173,7 +173,7 @@ impl App {
         self.flash_state = !self.flash_state; // Toggle flash state for animation
     }
 
-    pub fn get_trend_color(&self, name: &str, base_color: Color) -> Color {
+    pub fn trend_color(&self, name: &str, base_color: Color) -> Color {
         match (self.trends.get(name), self.flash_state) {
             (Some(Trend::Up), true) => Color::LightGreen,
             (Some(Trend::Up), false) => Color::Green,
@@ -218,7 +218,7 @@ impl App {
     pub fn select_next_purchase(&mut self) {
         if let Some(position) = self.selected_portfolio_position() {
             // 0 = Add New, 1 to purchases.len() = existing purchases
-            if self.selected_purchase < position.get_purchases().len() {
+            if self.selected_purchase < position.purchases().len() {
                 self.selected_purchase += 1;
             }
         }
@@ -265,7 +265,7 @@ impl App {
     /// `(index in the file, purchase)` under the cursor. The list shows
     /// "Add New" at 0, then the purchases newest first.
     fn selected_purchase_entry(&self) -> Option<(usize, &Purchase)> {
-        let purchases = self.selected_portfolio_position()?.get_purchases();
+        let purchases = self.selected_portfolio_position()?.purchases();
         purchases_newest_first(purchases)
             .get(self.selected_purchase.checked_sub(1)?)
             .copied()
@@ -287,7 +287,7 @@ impl App {
         };
     }
 
-    pub fn get_current_input(&self) -> &str {
+    pub fn current_input(&self) -> &str {
         match self.edit_field {
             EditField::Date => &self.purchase_date_input,
             EditField::Quantity => &self.purchase_quantity_input,
@@ -295,7 +295,7 @@ impl App {
         }
     }
 
-    pub fn get_current_input_mut(&mut self) -> &mut String {
+    pub fn current_input_mut(&mut self) -> &mut String {
         match self.edit_field {
             EditField::Date => &mut self.purchase_date_input,
             EditField::Quantity => &mut self.purchase_quantity_input,
@@ -371,11 +371,7 @@ impl App {
         self.save_purchase_form(App::save_purchase_to_file)
     }
 
-    fn find_and_update_position_by_identifier<F>(
-        &self,
-        sorted_position_index: usize,
-        updater: F,
-    ) -> Result<()>
+    fn update_position_in_file<F>(&self, sorted_position_index: usize, updater: F) -> Result<()>
     where
         F: FnOnce(&mut Map<String, Value>) -> Result<()>,
     {
@@ -409,7 +405,7 @@ impl App {
             .iter_mut()
             .filter_map(Value::as_object_mut)
             .filter(|obj| best.is_some() && level(obj) == best);
-        let name = selected_position.get_name();
+        let name = selected_position.display_name();
         let Some(position_json) = matches.next() else {
             bail!("Could not find position '{name}' in original data");
         };
@@ -433,7 +429,7 @@ impl App {
         quantity: f64,
         price: f64,
     ) -> Result<()> {
-        self.find_and_update_position_by_identifier(self.selected_position, |position_obj| {
+        self.update_position_in_file(self.selected_position, |position_obj| {
             let purchases = position_obj
                 .entry("Purchases".to_string())
                 .or_insert_with(|| Value::Array(vec![]))
@@ -460,7 +456,7 @@ impl App {
         let Some((index, selected)) = self.selected_purchase_entry() else {
             bail!("No purchase selected");
         };
-        self.find_and_update_position_by_identifier(self.selected_position, |position_obj| {
+        self.update_position_in_file(self.selected_position, |position_obj| {
             let purchases = position_obj
                 .get_mut("Purchases")
                 .ok_or_else(|| eyre!("No purchases found for this position"))?
@@ -557,13 +553,13 @@ fn match_position(obj: &Map<String, Value>, pos: &PortfolioPosition) -> Option<P
     if let (Some(id), Some(json_id)) = (pos.id(), field("Id")) {
         return (id == json_id).then_some(PositionMatch::Id);
     }
-    if field("Ticker") != pos.get_ticker() || field("AssetClass") != Some(pos.get_asset_class()) {
+    if field("Ticker") != pos.ticker() || field("AssetClass") != Some(pos.asset_class()) {
         return None;
     }
-    if field("Name") == pos.get_name_option() {
+    if field("Name") == pos.name() {
         return Some(PositionMatch::Name);
     }
-    (field("Name").is_none() && pos.get_ticker().is_some()).then_some(PositionMatch::Ticker)
+    (field("Name").is_none() && pos.ticker().is_some()).then_some(PositionMatch::Ticker)
 }
 
 #[cfg(test)]
@@ -616,7 +612,7 @@ mod tests {
             DisabledComponents::default(),
         );
         let mut portfolio = Portfolio::new();
-        for position in crate::position::from_string(positions).unwrap() {
+        for position in crate::position::positions_from_str(positions).unwrap() {
             portfolio.add_position(position);
         }
         app.portfolio = Some(portfolio);
@@ -736,7 +732,7 @@ mod tests {
         tx.send((Portfolio::new(), NetworkStatus::Partial)).unwrap();
         assert!(!app.try_receive_portfolio_update());
         assert_eq!(
-            app.selected_portfolio_position().unwrap().get_name(),
+            app.selected_portfolio_position().unwrap().display_name(),
             "Fake"
         );
 
@@ -832,13 +828,13 @@ mod tests {
         app.trends.insert("up".into(), Trend::Up);
         app.trends.insert("down".into(), Trend::Down);
         app.trends.insert("flat".into(), Trend::Neutral);
-        assert_eq!(app.get_trend_color("up", Color::White), Color::Green);
-        assert_eq!(app.get_trend_color("down", Color::White), Color::Red);
-        assert_eq!(app.get_trend_color("flat", Color::White), Color::White);
-        assert_eq!(app.get_trend_color("unknown", Color::Cyan), Color::Cyan);
+        assert_eq!(app.trend_color("up", Color::White), Color::Green);
+        assert_eq!(app.trend_color("down", Color::White), Color::Red);
+        assert_eq!(app.trend_color("flat", Color::White), Color::White);
+        assert_eq!(app.trend_color("unknown", Color::Cyan), Color::Cyan);
         app.flash_state = true;
-        assert_eq!(app.get_trend_color("up", Color::White), Color::LightGreen);
-        assert_eq!(app.get_trend_color("down", Color::White), Color::LightRed);
+        assert_eq!(app.trend_color("up", Color::White), Color::LightGreen);
+        assert_eq!(app.trend_color("down", Color::White), Color::LightRed);
     }
 
     #[test]
@@ -920,20 +916,20 @@ mod tests {
         app.purchase_price_input = "p".into();
         let mut seen = vec![];
         for _ in 0..3 {
-            seen.push(app.get_current_input().to_string());
+            seen.push(app.current_input().to_string());
             app.next_edit_field();
         }
         assert_eq!(seen, ["d", "q", "p"]);
         assert_eq!(app.edit_field, EditField::Date);
         app.previous_edit_field();
         assert_eq!(app.edit_field, EditField::Price);
-        app.get_current_input_mut().push('!');
+        app.current_input_mut().push('!');
         app.previous_edit_field();
         assert_eq!(app.edit_field, EditField::Quantity);
-        app.get_current_input_mut().push('!');
+        app.current_input_mut().push('!');
         app.previous_edit_field();
         assert_eq!(app.edit_field, EditField::Date);
-        app.get_current_input_mut().push('!');
+        app.current_input_mut().push('!');
         assert_eq!(
             [
                 &app.purchase_date_input,
@@ -1164,7 +1160,7 @@ mod tests {
 
     #[test]
     fn test_json_matches_position_by_name_and_ticker() {
-        let positions = crate::position::from_string(
+        let positions = crate::position::positions_from_str(
             r#"[{"Name": "N", "Ticker": "T", "AssetClass": "Stocks", "Amount": 1},
                 {"AssetClass": "Cash", "Amount": 1}]"#,
         )

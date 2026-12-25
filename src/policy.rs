@@ -278,7 +278,7 @@ impl Policy {
         Ok(())
     }
 
-    pub fn get_allocation(&self, asset_class: &str) -> Option<&AllocationTarget> {
+    pub fn allocation_target(&self, asset_class: &str) -> Option<&AllocationTarget> {
         self.allocations
             .iter()
             .find(|a| is_same_asset_class(&a.asset_class, asset_class))
@@ -431,10 +431,10 @@ target_percent = 40.0
 "#;
 
         let policy = Policy::from_str(toml).unwrap();
-        let stocks = policy.get_allocation("Stocks");
+        let stocks = policy.allocation_target("Stocks");
         assert!(stocks.is_some());
         assert_eq!(stocks.unwrap().target_percent, 60.0);
-        assert!(policy.get_allocation("Missing").is_none());
+        assert!(policy.allocation_target("Missing").is_none());
     }
 
     #[test]

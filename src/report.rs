@@ -19,7 +19,7 @@ pub async fn generate_markdown_report(
             content.push_str("## Portfolio Summary\n\n");
             content.push_str(&format!(
                 "- Total Value: {:.2} {}\n",
-                portfolio.get_total_value(),
+                portfolio.total_value(),
                 currency
             ));
             content.push_str(&format!("- Network Status: {network_status:?}\n\n"));

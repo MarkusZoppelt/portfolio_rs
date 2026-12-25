@@ -2,7 +2,7 @@ use eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 use crate::money::to_f64;
-use crate::position::{from_string, parse_purchase_date};
+use crate::position::{parse_purchase_date, positions_from_str};
 use crate::services::portfolio_loader::load_portfolio_file;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,15 +45,15 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
         .wrap_err_with(|| format!("failed to load portfolio file: {file_path}"))?;
 
     let positions =
-        from_string(&content).wrap_err_with(|| format!("invalid JSON in {file_path}"))?;
+        positions_from_str(&content).wrap_err_with(|| format!("invalid JSON in {file_path}"))?;
 
     let mut issues = Vec::new();
     let mut seen_tickers = std::collections::HashSet::new();
 
     for pos in &positions {
-        let name = pos.get_name();
-        let asset_class = pos.get_asset_class();
-        let amount = pos.get_amount();
+        let name = pos.display_name();
+        let asset_class = pos.asset_class();
+        let amount = pos.amount();
 
         if name == "Unknown" {
             issues.push(ValidationIssue {
@@ -88,7 +88,7 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
         }
 
         let is_cash = asset_class.eq_ignore_ascii_case("cash");
-        if is_cash && pos.get_ticker().is_some() {
+        if is_cash && pos.ticker().is_some() {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Warning,
                 position: Some(name.to_string()),
@@ -96,7 +96,7 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
             });
         }
 
-        if !is_cash && pos.get_ticker().is_none() {
+        if !is_cash && pos.ticker().is_none() {
             issues.push(ValidationIssue {
                 severity: ValidationSeverity::Warning,
                 position: Some(name.to_string()),
@@ -106,7 +106,7 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
 
         // With purchases, `amount` is already their quantity sum, so the two
         // cannot disagree here.
-        for purchase in pos.get_purchases() {
+        for purchase in pos.purchases() {
             let date = purchase.date.as_deref().filter(|d| !d.trim().is_empty());
             if let Some(date) = date.filter(|d| parse_purchase_date(d).is_none()) {
                 issues.push(ValidationIssue {
@@ -126,7 +126,7 @@ pub fn validate_portfolio_file(file_path: &str) -> Result<ValidationReport> {
             }
         }
 
-        if let Some(ticker) = pos.get_ticker() {
+        if let Some(ticker) = pos.ticker() {
             if !seen_tickers.insert(ticker) {
                 issues.push(ValidationIssue {
                     severity: ValidationSeverity::Warning,

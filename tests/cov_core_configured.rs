@@ -7,7 +7,7 @@ use std::sync::Once;
 
 use chrono::{TimeZone, Utc};
 use portfolio_rs::position::handle_position;
-use portfolio_rs::{from_string, AppState, Portfolio};
+use portfolio_rs::{positions_from_str, AppState, Portfolio};
 
 fn use_fixture_quotes() {
     static INIT: Once = Once::new();
@@ -23,9 +23,9 @@ fn use_fixture_quotes() {
 /// Two SPY (fixture: latest 500 USD, historic close 400) via the configured provider.
 async fn spy_portfolio() -> Portfolio {
     let mut positions =
-        from_string(r#"[{"Ticker": "SPY", "AssetClass": "Stocks", "Amount": 2}]"#).unwrap();
+        positions_from_str(r#"[{"Ticker": "SPY", "AssetClass": "Stocks", "Amount": 2}]"#).unwrap();
     let position = handle_position(&mut positions[0]).await.unwrap();
-    assert_eq!(position.get_name(), "Fake S&P Fund");
+    assert_eq!(position.display_name(), "Fake S&P Fund");
     assert_eq!(position.market_price(), 500.0);
     let mut portfolio = Portfolio::new();
     portfolio.add_position(position);
@@ -45,7 +45,7 @@ async fn historic_values_use_the_configured_provider() {
         (800.0, 1000.0)
     );
     assert_eq!(
-        portfolio.get_historic_securities_value(date).await.unwrap(),
+        portfolio.historic_securities_value(date).await.unwrap(),
         800.0
     );
 }
@@ -57,7 +57,7 @@ async fn app_state_new_uses_the_configured_provider() {
     state
         .set_positions_json(r#"[{"Ticker": "SPY", "AssetClass": "Stocks", "Amount": 2}]"#.into())
         .await;
-    let positions = state.get_positions().await;
+    let positions = state.positions().await;
     assert_eq!(positions[0].price, 500.0);
     assert_eq!(positions[0].value, 1000.0);
     assert_eq!(positions[0].name.as_deref(), Some("Fake S&P Fund"));

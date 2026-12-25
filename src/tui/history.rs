@@ -11,7 +11,7 @@ use crate::services::quotes::AnyProvider;
 
 /// Weekly cumulative invested amount from the first dated, priced purchase
 /// until `now`, ending with the current portfolio value.
-pub(super) fn get_historic_portfolio_data(
+pub(super) fn cumulative_invested_series(
     portfolio: &Portfolio,
     now: DateTime<Utc>,
 ) -> Vec<(f64, f64)> {
@@ -23,7 +23,7 @@ pub(super) fn get_historic_portfolio_data(
         .filter(|position| position.price_status() != PriceStatus::FxUnavailable)
         .flat_map(|position| {
             let fx = position.fx_factor_dec();
-            position.get_purchases().iter().map(move |p| (p, fx))
+            position.purchases().iter().map(move |p| (p, fx))
         })
         .filter_map(|(purchase, fx)| {
             let date = parse_purchase_date(purchase.date.as_deref()?)?;
@@ -60,7 +60,7 @@ pub(super) fn get_historic_portfolio_data(
     }
 
     // Add current portfolio value as the final point
-    let current_value = portfolio.get_total_value();
+    let current_value = portfolio.total_value();
     if current_value > 0.0 {
         weekly_data.push((week_index as f64, current_value));
     }
@@ -130,7 +130,7 @@ pub(super) async fn compute_weekly_series_batch<L: LiveData>(
     let earliest = portfolio
         .positions
         .iter()
-        .flat_map(|position| position.get_purchases())
+        .flat_map(|position| position.purchases())
         .filter_map(|purchase| parse_purchase_date(purchase.date.as_deref()?))
         .min();
     let Some(earliest) = earliest else {
@@ -144,14 +144,14 @@ pub(super) async fn compute_weekly_series_batch<L: LiveData>(
     let mut tickers: Vec<&str> = Vec::new();
     let mut holdings: Vec<Holding> = Vec::new();
     for position in portfolio.positions.iter().filter(|p| p.has_market_price()) {
-        if let Some(ticker) = position.get_ticker() {
+        if let Some(ticker) = position.ticker() {
             tickers.push(ticker);
             holdings.push(Holding {
                 amount: to_f64(position.value_at(Decimal::ONE)),
                 spot: position.market_price(),
             });
         } else {
-            cash_sum += position.get_balance();
+            cash_sum += position.balance();
         }
     }
 
@@ -175,7 +175,7 @@ pub(super) async fn compute_weekly_series_batch<L: LiveData>(
         .collect();
 
     // Ensure the final point equals the current live total
-    let current_value = portfolio.get_total_value();
+    let current_value = portfolio.total_value();
     if let Some(last) = series.last_mut().filter(|_| current_value > 0.0) {
         last.1 = current_value;
     }
@@ -197,7 +197,7 @@ mod tests {
     /// `positions` parsed without quotes: tickers stay unvalued.
     fn unvalued(positions: &str) -> Portfolio {
         let mut portfolio = Portfolio::new();
-        for position in crate::position::from_string(positions).unwrap() {
+        for position in crate::position::positions_from_str(positions).unwrap() {
             portfolio.add_position(position);
         }
         portfolio
@@ -205,7 +205,7 @@ mod tests {
 
     #[tokio::test]
     async fn invested_series_accumulates_purchases_weekly() {
-        let data = get_historic_portfolio_data(&portfolio(POSITIONS).await, now());
+        let data = cumulative_invested_series(&portfolio(POSITIONS).await, now());
         // 2025-01-06 to 2025-06-02 is 21 weeks: 22 weekly points plus the current value.
         assert_eq!(data.len(), 23);
         assert_eq!(data[0], (0.0, 400.0)); // first SPY at its estimated close
@@ -222,7 +222,7 @@ mod tests {
             r#"[{"Ticker": "SPY", "AssetClass": "Stocks", "Amount": 1,
                  "Purchases": [{"Quantity": 1, "Price": 10}, {"Date": "2025-01-01", "Quantity": 1}]}]"#,
         );
-        assert!(get_historic_portfolio_data(&undated, now()).is_empty());
+        assert!(cumulative_invested_series(&undated, now()).is_empty());
 
         // An unreadable date, a sale, and a product that underflows Decimal
         // to zero (1e-15 × 1e-15) invest nothing.
@@ -233,7 +233,7 @@ mod tests {
                                {"Date": "2025-01-01", "Quantity": 0.000000000000001,
                                 "Price": 0.000000000000001}]}]"#,
         );
-        assert!(get_historic_portfolio_data(&nothing, now()).is_empty());
+        assert!(cumulative_invested_series(&nothing, now()).is_empty());
     }
 
     #[test]
@@ -243,7 +243,7 @@ mod tests {
                  "Purchases": [{"Date": "2025-05-26", "Quantity": 1, "Price": 10}]}]"#,
         );
         assert_eq!(
-            get_historic_portfolio_data(&unpriced, now()),
+            cumulative_invested_series(&unpriced, now()),
             vec![(0.0, 10.0), (1.0, 10.0)]
         );
     }
@@ -303,13 +303,13 @@ mod tests {
         live.histories.insert("NOFX".to_string(), vec![7.0; 10]);
         // 2 × 500 USD at 2 USD per EUR, 6000 and 300.
         let total = 6800.0;
-        assert_eq!(portfolio.get_total_value(), total);
+        assert_eq!(portfolio.total_value(), total);
         assert_eq!(
             compute_weekly_series_batch(&portfolio, &live, now()).await,
             vec![(0.0, total), (1.0, total), (2.0, total)]
         );
         // Invested: 2 × 400 USD and 5000, then the current total.
-        let invested = get_historic_portfolio_data(&portfolio, now());
+        let invested = cumulative_invested_series(&portfolio, now());
         assert_eq!(invested[0], (0.0, 5400.0));
         assert_eq!(invested.last(), Some(&(3.0, total)));
     }

@@ -91,7 +91,7 @@ fn handle_form_key(app: &mut App, code: KeyCode) -> Action {
             app.purchase_date_input = format_partial_date(&digits);
         }
         KeyCode::Backspace => {
-            app.get_current_input_mut().pop();
+            app.current_input_mut().pop();
         }
         KeyCode::Char(c) => type_form_char(app, c),
         _ => {}
@@ -132,8 +132,8 @@ fn type_form_char(app: &mut App, c: char) {
         }
         EditField::Date => {}
         EditField::Quantity | EditField::Price => {
-            if c.is_ascii_digit() || (c == '.' && !app.get_current_input().contains('.')) {
-                app.get_current_input_mut().push(c);
+            if c.is_ascii_digit() || (c == '.' && !app.current_input().contains('.')) {
+                app.current_input_mut().push(c);
             }
         }
     }
@@ -161,7 +161,7 @@ mod tests {
             DisabledComponents::default(),
         );
         let mut portfolio = Portfolio::new();
-        for position in crate::position::from_string(POSITIONS).unwrap() {
+        for position in crate::position::positions_from_str(POSITIONS).unwrap() {
             portfolio.add_position(position);
         }
         app.set_portfolio(portfolio);

@@ -20,7 +20,7 @@ fn pid(p: &PortfolioPosition) -> String {
 pub fn kind(p: &PortfolioPosition) -> &'static str {
     if p.is_cash() {
         "cash"
-    } else if p.get_ticker().is_some() {
+    } else if p.ticker().is_some() {
         "market"
     } else {
         "manual"
@@ -96,7 +96,7 @@ pub fn data_status(complete: bool, has_stale: bool) -> &'static str {
 
 /// Base-currency value, `None` when unknown (no live price or FX rate).
 pub fn value_base(p: &PortfolioPosition) -> Option<Decimal> {
-    if p.get_ticker().is_some() && !p.has_market_price() {
+    if p.ticker().is_some() && !p.has_market_price() {
         None
     } else {
         Some(p.balance_dec())
@@ -196,7 +196,7 @@ pub fn position_rows(
     let mut rows: Vec<PositionRow> = all
         .iter()
         .filter(|p| include_manual || kind(p) != "manual")
-        .filter(|p| asset_class.is_none_or(|c| is_same_asset_class(p.get_asset_class(), c)))
+        .filter(|p| asset_class.is_none_or(|c| is_same_asset_class(p.asset_class(), c)))
         .map(|p| {
             let value = value_base(p);
             let market = kind(p) == "market";
@@ -207,10 +207,10 @@ pub fn position_rows(
             let pnl = p.pnl_dec().filter(|_| costed);
             PositionRow {
                 id: pid(p),
-                name: p.get_name().to_string(),
-                ticker: p.get_ticker().map(String::from),
+                name: p.display_name().to_string(),
+                ticker: p.ticker().map(String::from),
                 isin: None,
-                asset_class: p.get_asset_class().to_string(),
+                asset_class: p.asset_class().to_string(),
                 kind: kind(p).to_string(),
                 quantity: qty(p.quantity_dec()),
                 // The native quote stays even without FX; only base values
@@ -256,7 +256,7 @@ pub fn position_rows(
                 } else {
                     None
                 },
-                purchases_count: p.get_purchases().len(),
+                purchases_count: p.purchases().len(),
             }
         })
         .collect();
@@ -305,7 +305,7 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
         let id = p.id();
         match kind(p) {
             "market" => {
-                let ticker = p.get_ticker().unwrap_or_default();
+                let ticker = p.ticker().unwrap_or_default();
                 tickers
                     .entry(ticker.to_uppercase())
                     .or_default()
@@ -322,7 +322,7 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
                             ),
                         )
                         .position(id)
-                        .class(p.get_asset_class())
+                        .class(p.asset_class())
                         .detail(json!({ "priceCurrency": p.price_currency() })),
                     ),
                     _ if !p.has_market_price() => out.push(
@@ -337,7 +337,7 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
                             },
                         )
                         .position(id)
-                        .class(p.get_asset_class()),
+                        .class(p.asset_class()),
                     ),
                     _ => {}
                 }
@@ -352,7 +352,7 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
                             format!("{ticker} has no complete cost basis; PnL is unknown."),
                         )
                         .position(id)
-                        .class(p.get_asset_class()),
+                        .class(p.asset_class()),
                     );
                 }
             }
@@ -362,14 +362,14 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
                         "missing_ticker",
                         Severity::Info,
                         Category::DataQuality,
-                        format!("{} has no ticker and is valued manually.", p.get_name()),
+                        format!("{} has no ticker and is valued manually.", p.display_name()),
                     )
                     .position(id)
-                    .class(p.get_asset_class()),
+                    .class(p.asset_class()),
                 );
                 // Same rule as the CLI balances warning: a manual holding
                 // counts towards invested/PnL only with priced purchases.
-                if !p.has_complete_cost_basis() && p.get_amount() > 0.0 {
+                if !p.has_complete_cost_basis() && p.amount() > 0.0 {
                     out.push(
                         Finding::new(
                             "missing_cost_basis",
@@ -377,11 +377,11 @@ pub fn data_quality(portfolio: &Portfolio) -> Vec<Finding> {
                             Category::DataQuality,
                             format!(
                                 "{} has no complete cost basis; it is left out of invested and PnL.",
-                                p.get_name()
+                                p.display_name()
                             ),
                         )
                         .position(id)
-                        .class(p.get_asset_class()),
+                        .class(p.asset_class()),
                     );
                 }
             }
@@ -437,7 +437,7 @@ pub fn data_quality_summary(portfolio: &Portfolio, base: &str) -> DataQuality {
         .iter()
         .filter(|p| value_base(p).is_none())
     {
-        let ticker = p.get_ticker().unwrap_or_default().to_string();
+        let ticker = p.ticker().unwrap_or_default().to_string();
         if matches!(p.price_status(), PriceStatus::FxUnavailable) {
             let from = p.price_currency().unwrap_or("?").to_uppercase();
             let pair = format!("{from}/{}", base.to_uppercase());
@@ -448,7 +448,7 @@ pub fn data_quality_summary(portfolio: &Portfolio, base: &str) -> DataQuality {
             dq.missing_prices.push(ticker);
         }
         dq.affected_positions.push(pid(p));
-        let class = p.get_asset_class().to_string();
+        let class = p.asset_class().to_string();
         if !dq
             .affected_classes
             .iter()
@@ -660,8 +660,8 @@ pub fn allocation_with(
             let f = if basis == ExcludedBasis::LastPrice {
                 1.0
             } else {
-                let f = opts.gain_factor(p.get_asset_class())?;
-                gain_factors.insert(p.get_asset_class().to_string(), f);
+                let f = opts.gain_factor(p.asset_class())?;
+                gain_factors.insert(p.asset_class().to_string(), f);
                 f
             };
             Some(v.saturating_mul(dec(f)))
@@ -681,13 +681,13 @@ pub fn allocation_with(
     // Running sum of money(value) per class; reported class value is round2 of this.
     let mut rounded_sums: HashMap<String, f64> = HashMap::new();
     for p in &included {
-        let key = p.get_asset_class().to_lowercase();
+        let key = p.asset_class().to_lowercase();
         if !values.contains_key(&key) {
             order.push(key.clone());
         }
         let entry = values
             .entry(key.clone())
-            .or_insert_with(|| (p.get_asset_class().to_string(), Some(Decimal::ZERO)));
+            .or_insert_with(|| (p.asset_class().to_string(), Some(Decimal::ZERO)));
         entry.1 = match (entry.1, value_base(p)) {
             (Some(sum), Some(v)) => Some(sum.saturating_add(v)),
             // Immaterial exclusions: the class is its priced part.
@@ -707,12 +707,12 @@ pub fn allocation_with(
         let own: Vec<&PortfolioPosition> = excluded
             .iter()
             .copied()
-            .filter(|p| p.get_asset_class().to_lowercase() == key)
+            .filter(|p| p.asset_class().to_lowercase() == key)
             .collect();
         let other: Vec<&PortfolioPosition> = excluded
             .iter()
             .copied()
-            .filter(|p| p.get_asset_class().to_lowercase() != key)
+            .filter(|p| p.asset_class().to_lowercase() != key)
             .collect();
         Some(share_range(
             priced.get(key).copied().unwrap_or(Decimal::ZERO),
@@ -731,7 +731,7 @@ pub fn allocation_with(
     let mut untargeted = Vec::new();
     for key in &order {
         let (label, value) = &values[key];
-        let target = policy.and_then(|pol| pol.get_allocation(label));
+        let target = policy.and_then(|pol| pol.allocation_target(label));
         // Without a policy every held class (Cash included) is untargeted.
         if target.is_none() {
             untargeted.push(label.clone());
@@ -933,7 +933,7 @@ pub fn unknown_gain_factor_findings(portfolio: &Portfolio, opts: &PolicyOptions)
     let known: std::collections::BTreeSet<String> = portfolio
         .positions
         .iter()
-        .map(|p| p.get_asset_class().to_lowercase())
+        .map(|p| p.asset_class().to_lowercase())
         .collect();
     let mut unknown = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
@@ -978,7 +978,7 @@ pub fn check_policy_with(
     let priced_only = |v: Decimal| percent_of(v, alloc.total).map_or(0.0, pct);
     let class_priced = |class: &str| -> Decimal {
         let positions = portfolio.positions.iter();
-        let of_class = positions.filter(|p| is_same_asset_class(p.get_asset_class(), class));
+        let of_class = positions.filter(|p| is_same_asset_class(p.asset_class(), class));
         saturating_sum(of_class.filter_map(value_base))
     };
     let range_detail = |c: &ClassAllocation| {
@@ -1022,7 +1022,7 @@ pub fn check_policy_with(
         }
         let own_excluded = alloc.immaterial
             && portfolio.positions.iter().any(|p| {
-                value_base(p).is_none() && is_same_asset_class(p.get_asset_class(), &c.asset_class)
+                value_base(p).is_none() && is_same_asset_class(p.asset_class(), &c.asset_class)
             });
         match c.drift_points {
             // Immaterial exclusions: an unpriced position of this class may
@@ -1069,7 +1069,7 @@ pub fn check_policy_with(
     }
     for class in &alloc.missing {
         let target = policy
-            .get_allocation(class)
+            .allocation_target(class)
             .map_or(0.0, |t| t.target_percent);
         if target > 0.0 {
             findings.push(
@@ -1141,9 +1141,9 @@ pub fn check_policy_with(
                 possible.push(json!({ "code": "single_position_limit", "positionId": p.id() }));
                 findings.push(
                     Finding::new("possible_breach", Severity::Warning, Category::Constraint,
-                        format!("{} may exceed the {limit:.2}% position limit ({min:.2}–{max:.2}% possible; {:.2}% of the priced part); checked on a partial basis because prices are missing.", p.get_name(), priced_only(v)))
+                        format!("{} may exceed the {limit:.2}% position limit ({min:.2}–{max:.2}% possible; {:.2}% of the priced part); checked on a partial basis because prices are missing.", p.display_name(), priced_only(v)))
                         .position(p.id())
-                        .class(p.get_asset_class())
+                        .class(p.asset_class())
                         .detail(json!({ "code": "single_position_limit", "limitPercent": limit, "actualPercentMin": min, "actualPercentMax": max, "pricedOnlyPercent": priced_only(v), "basis": "partial" })),
                 );
                 continue;
@@ -1163,11 +1163,11 @@ pub fn check_policy_with(
                         Category::Constraint,
                         format!(
                             "{} is {shown} of the portfolio (limit {limit:.2}%).",
-                            p.get_name()
+                            p.display_name()
                         ),
                     )
                     .position(p.id())
-                    .class(p.get_asset_class()),
+                    .class(p.asset_class()),
                 );
             }
         }
@@ -1352,7 +1352,7 @@ pub fn transactions(
     let opening_date = portfolio
         .positions
         .iter()
-        .flat_map(PortfolioPosition::get_purchases)
+        .flat_map(PortfolioPosition::purchases)
         .filter_map(|pur| pur.date.as_deref().and_then(parse_purchase_date))
         .min()
         .map(|d| (d.format("%Y-%m-%d").to_string(), "earliest_purchase"))
@@ -1364,7 +1364,7 @@ pub fn transactions(
         } else {
             Some(base.to_string())
         };
-        if p.is_cash() && p.get_purchases().is_empty() {
+        if p.is_cash() && p.purchases().is_empty() {
             let balance = p.balance_dec();
             out.push(Transaction {
                 id: format!("tx_{id}_opening"),
@@ -1374,7 +1374,7 @@ pub fn transactions(
                 tx_type: TxType::Deposit,
                 position_id: id.clone(),
                 ticker: None,
-                asset_class: p.get_asset_class().to_string(),
+                asset_class: p.asset_class().to_string(),
                 quantity: qty(balance),
                 price: Some(1.0),
                 price_source: "cash".to_string(),
@@ -1384,7 +1384,7 @@ pub fn transactions(
                 amount_base: Some(money(balance)),
             });
         }
-        for (i, pur) in p.get_purchases().iter().enumerate() {
+        for (i, pur) in p.purchases().iter().enumerate() {
             let cash = p.is_cash();
             let (price, source) = match (pur.recorded_price(), pur.estimated_price) {
                 // Cash moves at par in its own currency.
@@ -1423,8 +1423,8 @@ pub fn transactions(
                     (false, false) => TxType::Buy,
                 },
                 position_id: id.clone(),
-                ticker: p.get_ticker().map(String::from),
-                asset_class: p.get_asset_class().to_string(),
+                ticker: p.ticker().map(String::from),
+                asset_class: p.asset_class().to_string(),
                 quantity: qty(q),
                 price: price.map(|d| to_f64(d.round_dp(6))),
                 price_source: source.to_string(),

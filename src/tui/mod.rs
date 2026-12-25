@@ -42,7 +42,7 @@ pub enum Component {
     Price,
     AvgCost,
     Invested,
-    PnL,
+    Pnl,
     Hist,
     Daily,
     Balance,
@@ -64,7 +64,7 @@ impl Component {
             Component::Price,
             Component::AvgCost,
             Component::Invested,
-            Component::PnL,
+            Component::Pnl,
             Component::Hist,
             Component::Daily,
             Component::Balance,
@@ -86,7 +86,7 @@ impl Component {
             Component::Price => "price",
             Component::AvgCost => "avg_cost",
             Component::Invested => "invested",
-            Component::PnL => "pnl",
+            Component::Pnl => "pnl",
             Component::Hist => "%hist",
             Component::Daily => "%day",
             Component::Balance => "balance",
@@ -108,7 +108,7 @@ impl Component {
             Component::Price => "Market price column in the balances table",
             Component::AvgCost => "Average cost column (from purchases)",
             Component::Invested => "Invested amount column (from purchases)",
-            Component::PnL => "Unrealized PnL column",
+            Component::Pnl => "Unrealized PnL column",
             Component::Hist => "Historic variation % column (vs invested)",
             Component::Daily => "Daily variation % column (vs previous close)",
             Component::Balance => "Balance column in the balances table",
@@ -134,7 +134,7 @@ impl FromStr for Component {
             "price" => Ok(Component::Price),
             "avg_cost" => Ok(Component::AvgCost),
             "invested" => Ok(Component::Invested),
-            "pnl" => Ok(Component::PnL),
+            "pnl" => Ok(Component::Pnl),
             "%hist" | "hist" => Ok(Component::Hist),
             "%day" | "day" => Ok(Component::Daily),
             "balance" => Ok(Component::Balance),
@@ -218,8 +218,7 @@ impl Tab {
         &[Tab::Overview, Tab::Balances]
     }
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "overview" => Some(Tab::Overview),
             "balances" => Some(Tab::Balances),
@@ -280,7 +279,7 @@ mod tests {
     fn disabled_components_collect_every_unknown_name() {
         let mut disabled = DisabledComponents::new(vec!["help".into(), "pnl".into()]).unwrap();
         assert!(disabled.is_disabled(Component::Help));
-        assert!(disabled.is_disabled(Component::PnL));
+        assert!(disabled.is_disabled(Component::Pnl));
         assert!(!disabled.is_disabled(Component::Name));
         disabled.disable_component(Component::Name);
         assert!(disabled.is_disabled(Component::Name));
@@ -295,9 +294,9 @@ mod tests {
 
     #[test]
     fn tabs_parse_case_insensitively_and_have_titles() {
-        assert_eq!(Tab::from_str("Overview"), Some(Tab::Overview));
-        assert_eq!(Tab::from_str("BALANCES"), Some(Tab::Balances));
-        assert_eq!(Tab::from_str("charts"), None);
+        assert_eq!(Tab::parse("Overview"), Some(Tab::Overview));
+        assert_eq!(Tab::parse("BALANCES"), Some(Tab::Balances));
+        assert_eq!(Tab::parse("charts"), None);
         assert_eq!(Tab::Overview.title(), "Overview & Allocation");
         assert_eq!(Tab::Balances.title(), "Balances");
         assert_eq!(Tab::all(), &[Tab::Overview, Tab::Balances]);

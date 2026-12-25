@@ -187,9 +187,9 @@ impl PortfolioContext {
         let mut data_quality_flags = Vec::new();
 
         for position in &portfolio.positions {
-            let priced = position.get_ticker().is_none() || position.has_market_price();
+            let priced = position.ticker().is_none() || position.has_market_price();
             let value_dec = priced.then(|| position.balance_dec());
-            let asset_class = position.get_asset_class().to_string();
+            let asset_class = position.asset_class().to_string();
             let is_cash = position.is_cash();
 
             let allocation_entry = allocation
@@ -201,28 +201,27 @@ impl PortfolioContext {
             };
             allocation_entry.2 += 1;
 
-            if position.get_ticker().is_some()
+            if position.ticker().is_some()
                 && position.price_currency().is_some()
                 && !position.has_complete_cost_basis()
             {
                 data_quality_flags.push(format!(
                     "Missing cost basis for {}; historic closes or FX rates for its purchases are unavailable (a recorded `Price` on each purchase avoids the lookup).",
-                    position.get_name()
+                    position.display_name()
                 ));
             }
 
-            if position.get_ticker().is_none() && !is_cash {
+            if position.ticker().is_none() && !is_cash {
                 data_quality_flags.push(format!(
                     "No ticker for {}; live pricing and market movement are unavailable.",
-                    position.get_name()
+                    position.display_name()
                 ));
             }
 
-            if position.get_ticker().is_some() && position.has_native_price() && position.is_stale()
-            {
+            if position.ticker().is_some() && position.has_native_price() && position.is_stale() {
                 data_quality_flags.push(format!(
                     "Price for {} is stale (older than the stale threshold; as of {}).",
-                    position.get_name(),
+                    position.display_name(),
                     position.price_as_of().unwrap_or("unknown")
                 ));
             }
@@ -231,25 +230,25 @@ impl PortfolioContext {
                 data_quality_flags.push(format!(
                     "No FX rate from {} to the base currency for {}; position excluded from totals and invested unknown.",
                     position.price_currency().unwrap_or("?"),
-                    position.get_name()
+                    position.display_name()
                 ));
-            } else if position.get_ticker().is_some() && !position.has_market_price() {
+            } else if position.ticker().is_some() && !position.has_market_price() {
                 data_quality_flags.push(format!(
                     "No current market price for {}; position excluded from totals.",
-                    position.get_name()
+                    position.display_name()
                 ));
             }
 
             positions.push(PositionContext {
-                name: position.get_name().to_string(),
-                ticker: position.get_ticker().map(ToString::to_string),
+                name: position.display_name().to_string(),
+                ticker: position.ticker().map(ToString::to_string),
                 asset_class,
                 quantity: to_f64(position.quantity_dec()),
                 // Native quote even without FX; only `value` needs the rate.
-                price: (position.get_ticker().is_some() && position.has_native_price())
+                price: (position.ticker().is_some() && position.has_native_price())
                     .then(|| position.market_price()),
                 // Unknown stays null: never label a foreign quote as base.
-                price_currency: if position.get_ticker().is_some() {
+                price_currency: if position.ticker().is_some() {
                     position
                         .price_currency()
                         .map(str::to_uppercase)
@@ -257,10 +256,10 @@ impl PortfolioContext {
                 } else {
                     None
                 },
-                price_as_of: (position.get_ticker().is_some() && position.has_native_price())
+                price_as_of: (position.ticker().is_some() && position.has_native_price())
                     .then(|| position.price_as_of().map(String::from))
                     .flatten(),
-                is_stale: position.get_ticker().is_some()
+                is_stale: position.ticker().is_some()
                     && position.has_native_price()
                     && position.is_stale(),
                 // Same cents as MCP `valueBase` (`money`), so summary totals can

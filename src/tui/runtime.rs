@@ -271,7 +271,11 @@ mod tests {
         let (fallback, status) = poll_portfolio(&live, &missing, POSITIONS).await;
         assert_eq!(status, NetworkStatus::Connected);
         // Sorted by value: Stocks 1000, Cash 1000, Bonds 900, Gold 200.
-        let names: Vec<&str> = fallback.positions.iter().map(|p| p.get_name()).collect();
+        let names: Vec<&str> = fallback
+            .positions
+            .iter()
+            .map(|p| p.display_name())
+            .collect();
         assert_eq!(names.last(), Some(&"Gold"));
         assert_eq!(names.len(), 4);
         assert_eq!(poll_history(&live, &missing, now()).await, None);
@@ -283,7 +287,7 @@ mod tests {
         )
         .unwrap();
         let (from_file, _) = poll_portfolio(&live, &file, POSITIONS).await;
-        assert_eq!(from_file.get_total_value(), 7.0);
+        assert_eq!(from_file.total_value(), 7.0);
         // Without dated purchases the chart is empty, but still an update.
         assert_eq!(poll_history(&live, &file, now()).await, Some(vec![]));
     }
@@ -308,7 +312,7 @@ mod tests {
         std::fs::write(&file, POSITIONS).unwrap();
         reload(&mut app, &live, now()).await;
         assert_eq!(app.positions_str, POSITIONS);
-        assert_eq!(app.portfolio.as_ref().unwrap().get_total_value(), 3100.0);
+        assert_eq!(app.portfolio.as_ref().unwrap().total_value(), 3100.0);
         assert_eq!(app.historic_data.as_ref().map(Vec::len), Some(22));
         assert_eq!(app.trends.len(), 4);
         assert!(!app.flash_state);
@@ -336,7 +340,7 @@ mod tests {
             .recv()
             .await
             .unwrap();
-        assert_eq!(portfolio.get_total_value(), 3100.0);
+        assert_eq!(portfolio.total_value(), 3100.0);
         assert_eq!(status, NetworkStatus::Connected);
         let series = app
             .historic_receiver
@@ -447,7 +451,7 @@ mod tests {
             .recv()
             .await
             .unwrap();
-        assert_eq!(portfolio.get_total_value(), 3100.0);
+        assert_eq!(portfolio.total_value(), 3100.0);
 
         std::fs::write(&file, POSITIONS).unwrap();
         let series = app

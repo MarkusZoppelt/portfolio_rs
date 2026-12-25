@@ -2,6 +2,7 @@
 
 use super::dto::*;
 use super::performance as perf;
+use super::snapshots::round2;
 use super::{analytics, snapshots, ServedPortfolio};
 use crate::policy::is_same_asset_class;
 use crate::portfolio::Portfolio;
@@ -132,13 +133,13 @@ fn price_manual_transactions(
             .positions
             .iter()
             .find(|p| p.id() == Some(tx.position_id.as_str()))
-            .filter(|p| p.get_ticker().is_none() && !p.is_cash())
+            .filter(|p| p.ticker().is_none() && !p.is_cash())
         else {
             continue;
         };
         let quantity = crate::money::to_f64(p.quantity_dec());
         if quantity > 0.0 {
-            tx.price = Some((p.get_balance() / quantity * 1e6).round() / 1e6);
+            tx.price = Some((p.balance() / quantity * 1e6).round() / 1e6);
             tx.price_source = "manual_unit_value".to_string();
         }
         if tx
@@ -228,7 +229,7 @@ impl PortfolioServer {
         let mut known: Vec<String> = portfolio
             .positions
             .iter()
-            .map(|p| p.get_asset_class().to_string())
+            .map(|p| p.asset_class().to_string())
             .collect();
         if let Some(policy) = self.served.state.policy().await {
             known.extend(policy.allocations.iter().map(|a| a.asset_class.clone()));
@@ -314,7 +315,7 @@ impl PortfolioServer {
     /// commands; `invalid_data` when the positions file does not parse.
     async fn context(&self) -> Result<crate::context::PortfolioContext, ToolError> {
         self.check_data().await?;
-        // AppState::get_context without its never-failing Result.
+        // AppState::context without its never-failing Result.
         let state = &self.served.state;
         let portfolio = state.portfolio().await;
         let network_status = format!("{:?}", *state.network_status.read().await);
@@ -887,7 +888,7 @@ impl PortfolioServer {
         let known_end = end
             .as_ref()
             .filter(|e| e.complete)
-            .map(|e| perf::r2(e.total_base));
+            .map(|e| round2(e.total_base));
         let (Some(start), Some(end)) = (start, end) else {
             out.end_value = known_end;
             warnings.push(Finding::new(
@@ -1064,13 +1065,13 @@ impl PortfolioServer {
             return Ok(Json(out));
         };
         let t = perf::total(&effects);
-        out.start_value = Some(perf::r2(t.start_value));
-        out.end_value = Some(perf::r2(t.end_value));
-        out.change = Some(perf::r2(t.change()));
-        out.net_contributions = Some(perf::r2(t.net_contributions));
-        out.market_effect = Some(perf::r2(t.market_effect));
+        out.start_value = Some(round2(t.start_value));
+        out.end_value = Some(round2(t.end_value));
+        out.change = Some(round2(t.change()));
+        out.net_contributions = Some(round2(t.net_contributions));
+        out.market_effect = Some(round2(t.market_effect));
         out.income_effect = Some(0.0);
-        out.manual_revaluation = Some(perf::r2(t.manual_revaluation));
+        out.manual_revaluation = Some(round2(t.manual_revaluation));
         let mut points = vec![start.clone()];
         points.extend(
             snaps
@@ -1156,7 +1157,7 @@ impl PortfolioServer {
         let mut unknown_classes = Vec::new();
         let mut unknown_total = 0.0;
         for (id, (class, e)) in &effects {
-            let rounded = perf::r2(e.external_unknown);
+            let rounded = round2(e.external_unknown);
             if rounded == 0.0 {
                 continue;
             }
@@ -1167,7 +1168,7 @@ impl PortfolioServer {
             unknown_total += rounded;
         }
         if !unknown_ids.is_empty() {
-            let unknown_total = perf::r2(unknown_total);
+            let unknown_total = round2(unknown_total);
             let n = unknown_ids.len();
             push_approximate(
                 &mut warnings,
@@ -1196,7 +1197,7 @@ impl PortfolioServer {
             .filter_map(|p| {
                 Some((
                     p.id()?.to_string(),
-                    (p.get_name().to_string(), p.get_ticker().map(String::from)),
+                    (p.display_name().to_string(), p.ticker().map(String::from)),
                 ))
             })
             .collect();
@@ -1204,15 +1205,15 @@ impl PortfolioServer {
             name: None,
             ticker: None,
             key,
-            start_value: perf::r2(e.start_value),
-            end_value: perf::r2(e.end_value),
-            change: perf::r2(e.change()),
-            net_contributions: perf::r2(e.net_contributions),
-            market_effect: perf::r2(e.market_effect),
-            manual_revaluation: perf::r2(e.manual_revaluation),
-            internal_transfers: perf::r2(e.internal_transfers),
-            external_flows: perf::r2(e.external_flows),
-            external_unknown: perf::r2(e.external_unknown),
+            start_value: round2(e.start_value),
+            end_value: round2(e.end_value),
+            change: round2(e.change()),
+            net_contributions: round2(e.net_contributions),
+            market_effect: round2(e.market_effect),
+            manual_revaluation: round2(e.manual_revaluation),
+            internal_transfers: round2(e.internal_transfers),
+            external_flows: round2(e.external_flows),
+            external_unknown: round2(e.external_unknown),
         };
         out.breakdown = match input.group_by.unwrap_or_default() {
             GroupBy::None => Vec::new(),

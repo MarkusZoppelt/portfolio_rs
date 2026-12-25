@@ -12,7 +12,7 @@ use portfolio_rs::AppState;
 async fn total_value() -> eyre::Result<f64> {
     let state = AppState::new("EUR".to_string());
     state.load_file("positions.json").await?;
-    let summary = state.get_portfolio_summary().await;
+    let summary = state.portfolio_summary().await;
     Ok(summary.total_value)
 }
 ```
