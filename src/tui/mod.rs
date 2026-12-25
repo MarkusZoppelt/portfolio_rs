@@ -1,11 +1,9 @@
-//! Interactive terminal UI (the default mode), see `docs/tui.md`.
+//! The terminal UI, which is the default command. See `docs/tui.md`.
 //!
-//! The pure parts are split so they can be tested without a terminal:
-//! [`App`] holds the state, `input` maps key events to state changes,
-//! `render` draws an [`App`] into any ratatui backend, `history` builds the
-//! growth chart series, and `runtime` drives the loop with injected live data
-//! and events. Only the real terminal and the live Yahoo calls live in the
-//! `*_io.rs` files.
+//! Most of the code works without a terminal and is tested that way. [`App`]
+//! holds the state, `input` handles keys, `render` draws the screen, `history`
+//! calculates the chart and `runtime` runs the event loop. Only the files that
+//! end in `_io.rs` use the real terminal and the network.
 
 mod app;
 mod format;
@@ -26,30 +24,47 @@ use std::str::FromStr;
 pub use app::App;
 pub use terminal_io::run_tui;
 
+/// A part of the screen that the user can hide with `--disable`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Component {
     // Overview tab components
+    /// The tabs at the top.
     TabBar,
+    /// The total value in large text.
     TotalValue,
+    /// The chart of past values.
     PortfolioGrowth,
+    /// The bars for each asset class.
     AssetBreakdown,
+    /// The share of each position.
     DetailedAllocation,
+    /// The list of keys at the bottom.
     Help,
     // Balances tab components (table columns)
+    /// The column with the name.
     Name,
+    /// The column with the asset class.
     AssetClass,
+    /// The column with the quantity.
     Amount,
+    /// The column with the latest price.
     Price,
+    /// The column with the average purchase price.
     AvgCost,
+    /// The column with the purchase cost.
     Invested,
+    /// The column with the unrealized profit or loss.
     Pnl,
+    /// The column with the change since the purchase in percent.
     Hist,
+    /// The column with the change since the previous close in percent.
     Daily,
+    /// The column with the current value.
     Balance,
 }
 
 impl Component {
-    /// Returns all available components
+    /// Return all components.
     pub fn all() -> Vec<Component> {
         vec![
             Component::TabBar,
@@ -71,7 +86,7 @@ impl Component {
         ]
     }
 
-    /// Returns the string representation of the component
+    /// Return the name that `--disable` accepts.
     pub fn as_str(&self) -> &'static str {
         match self {
             Component::TabBar => "tab_bar",
@@ -93,7 +108,7 @@ impl Component {
         }
     }
 
-    /// Returns a description of what the component does
+    /// Return a short description for the user.
     pub fn description(&self) -> &'static str {
         match self {
             Component::TabBar => "Top navigation bar showing active tab",
@@ -149,12 +164,30 @@ impl Display for Component {
     }
 }
 
+/// The components that the user has hidden.
 #[derive(Debug, Clone, Default)]
 pub struct DisabledComponents {
     disabled: HashSet<Component>,
 }
 
 impl DisabledComponents {
+    /// Create the set from names, as entered with `--disable`.
+    ///
+    /// # Errors
+    ///
+    /// Returns one message for each name that is not known.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use portfolio_rs::tui::{Component, DisabledComponents};
+    ///
+    /// let disabled = DisabledComponents::new(vec!["help".to_string()]).unwrap();
+    /// assert!(disabled.is_disabled(Component::Help));
+    /// assert!(!disabled.is_disabled(Component::TabBar));
+    ///
+    /// assert!(DisabledComponents::new(vec!["unknown".to_string()]).is_err());
+    /// ```
     pub fn new(disabled_list: Vec<String>) -> Result<Self, Vec<String>> {
         let mut disabled = HashSet::new();
         let mut errors = Vec::new();
@@ -175,34 +208,49 @@ impl DisabledComponents {
         }
     }
 
+    /// Hide a component.
     pub fn disable_component(&mut self, component: Component) {
         self.disabled.insert(component);
     }
 
+    /// Return `true` if a component is hidden.
     pub fn is_disabled(&self, component: Component) -> bool {
         self.disabled.contains(&component)
     }
 }
 
+/// A tab of the terminal UI.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Tab {
+    /// The total value, the chart and the allocation.
     Overview,
+    /// The table of positions.
     Balances,
 }
 
+/// What the user is currently doing. This decides what a key does.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AppMode {
+    /// Looking at a tab.
     Normal,
+    /// Editing an amount directly. No key opens this mode anymore.
     Edit,
+    /// Looking at the purchases of a position.
     PurchaseList,
+    /// Entering a new purchase.
     AddPurchase,
+    /// Changing an existing purchase.
     EditPurchase,
 }
 
+/// A field of the purchase form.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditField {
+    /// The date.
     Date,
+    /// The quantity.
     Quantity,
+    /// The price per unit.
     Price,
 }
 
@@ -218,6 +266,8 @@ impl Tab {
         &[Tab::Overview, Tab::Balances]
     }
 
+    /// Parse `overview` or `balances`, in upper or lower case. Returns `None`
+    /// for anything else.
     pub fn parse(s: &str) -> Option<Self> {
         match s.to_lowercase().as_str() {
             "overview" => Some(Tab::Overview),
@@ -227,17 +277,28 @@ impl Tab {
     }
 }
 
+/// How a value changed since the last update.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Trend {
+    /// The value went up.
     Up,
+    /// The value went down.
     Down,
+    /// The value did not change, or there is nothing to compare it with.
     Neutral,
 }
 
+/// How many prices could be loaded.
+///
+/// Positions without a ticker do not matter. Prices from the cache do not
+/// count.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NetworkStatus {
+    /// All prices could be loaded.
     Connected,
+    /// No price could be loaded.
     Disconnected,
+    /// Some prices could be loaded.
     Partial,
 }
 

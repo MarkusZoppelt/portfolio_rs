@@ -1,4 +1,5 @@
-//! TUI state and the purchase edits it writes back to the portfolio file.
+//! The state of the terminal UI, and the changes it writes to the portfolio
+//! file.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -17,36 +18,66 @@ use crate::portfolio::Portfolio;
 use crate::position::{ensure_json_position_ids, parse_purchase_date, PortfolioPosition, Purchase};
 use crate::services::atomic_write::write_atomic_with_backup;
 
+/// The state of the terminal UI.
 pub struct App {
+    /// The visible tab.
     pub current_tab: Tab,
+    /// The portfolio with its latest prices.
     pub portfolio: Option<Portfolio>,
+    /// Whether the program should end.
     pub should_quit: bool,
+    /// Whether the first prices are still being loaded.
     pub loading: bool,
+    /// A message to show until the next key press.
     pub error_message: Option<String>,
+    /// The base currency.
     pub currency: String,
+    /// The last known value of each position, by name. See
+    /// [`App::update_trends`].
     pub previous_values: HashMap<String, f64>,
+    /// How the value of each position changed, by name.
     pub trends: HashMap<String, Trend>,
+    /// The time of the last update.
     pub last_update: Instant,
+    /// Changes with each update, so that the screen can show it.
     pub flash_state: bool,
+    /// The text of the portfolio file.
     pub positions_str: String,
+    /// What the user is currently doing.
     pub mode: AppMode,
+    /// The selected row in the table of positions.
     pub selected_position: usize,
+    /// The selected row in the list of purchases. Row 0 adds a new one.
     pub selected_purchase: usize,
+    /// The text of the amount editor. See [`AppMode::Edit`].
     pub edit_input: String,
+    /// The date in the purchase form.
     pub purchase_date_input: String,
+    /// The quantity in the purchase form.
     pub purchase_quantity_input: String,
+    /// The price in the purchase form.
     pub purchase_price_input: String,
+    /// The active field of the purchase form.
     pub edit_field: EditField,
+    /// The path of the portfolio file.
     pub data_file_path: String,
+    /// Receives the portfolio with new prices from a background task.
     pub portfolio_receiver: Option<mpsc::UnboundedReceiver<(Portfolio, NetworkStatus)>>,
-    // Historic graph data and channel to receive async updates
+    /// The points of the chart. Each one is the number of weeks since the start
+    /// and the value.
     pub historic_data: Option<Vec<(f64, f64)>>,
+    /// Receives new points for the chart from a background task.
     pub historic_receiver: Option<mpsc::UnboundedReceiver<Vec<(f64, f64)>>>,
+    /// How many prices could be loaded the last time.
     pub network_status: NetworkStatus,
+    /// The parts of the screen that are hidden.
     pub disabled_components: DisabledComponents,
 }
 
 impl App {
+    /// Creates the state without a portfolio.
+    ///
+    /// Call [`App::set_portfolio`] to show one.
     pub fn new(
         currency: String,
         positions_str: String,
@@ -82,6 +113,7 @@ impl App {
         }
     }
 
+    /// Sets the channel for updates of the portfolio.
     pub fn set_portfolio_receiver(
         &mut self,
         receiver: mpsc::UnboundedReceiver<(Portfolio, NetworkStatus)>,
@@ -89,10 +121,16 @@ impl App {
         self.portfolio_receiver = Some(receiver);
     }
 
+    /// Sets the channel for updates of the chart.
     pub fn set_historic_receiver(&mut self, receiver: mpsc::UnboundedReceiver<Vec<(f64, f64)>>) {
         self.historic_receiver = Some(receiver);
     }
 
+    /// Shows a new version of the portfolio if one has arrived.
+    ///
+    /// Returns `true` if there was one. An update that arrives while the user
+    /// edits purchases is dropped, because it could change the order of the
+    /// rows.
     pub fn try_receive_portfolio_update(&mut self) -> bool {
         let Some(Ok((portfolio, network_status))) =
             self.portfolio_receiver.as_mut().map(|r| r.try_recv())
@@ -109,6 +147,8 @@ impl App {
         true
     }
 
+    /// Shows a new version of the chart if one has arrived. Returns `true` if
+    /// there was one.
     pub fn try_receive_historic_update(&mut self) -> bool {
         let Some(Ok(series)) = self.historic_receiver.as_mut().map(|r| r.try_recv()) else {
             return false;
@@ -118,7 +158,7 @@ impl App {
         true
     }
 
-    /// Show a freshly valued portfolio and flash the refresh indicator.
+    /// Shows a portfolio with new prices and highlights what changed.
     pub(super) fn apply_refresh(&mut self, portfolio: Portfolio, network_status: NetworkStatus) {
         self.update_trends(&portfolio);
         self.set_portfolio(portfolio);
@@ -126,6 +166,7 @@ impl App {
         self.mark_refreshed();
     }
 
+    /// Shows a portfolio.
     pub fn set_portfolio(&mut self, portfolio: Portfolio) {
         self.portfolio = Some(portfolio);
         self.loading = false;
@@ -138,16 +179,21 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// Goes to the next tab, or from the last one to the first.
     pub fn next_tab(&mut self) {
         let tabs = Tab::all();
         self.current_tab = tabs[(self.tab_index() + 1) % tabs.len()];
     }
 
+    /// Goes to the previous tab, or from the first one to the last.
     pub fn previous_tab(&mut self) {
         let tabs = Tab::all();
         self.current_tab = tabs[(self.tab_index() + tabs.len() - 1) % tabs.len()];
     }
 
+    /// Compares the value of each position with the last one.
+    ///
+    /// Changes of less than 0.01 are ignored.
     pub fn update_trends(&mut self, portfolio: &Portfolio) {
         // Use a small threshold to avoid noise from tiny changes
         let threshold = 0.01; // 1 cent threshold
@@ -168,11 +214,14 @@ impl App {
         }
     }
 
+    /// Remembers the current time as the time of the last update.
     pub fn mark_refreshed(&mut self) {
         self.last_update = Instant::now();
         self.flash_state = !self.flash_state; // Toggle flash state for animation
     }
 
+    /// Returns the color for a position that went up or down, or `base_color` if
+    /// it did not change.
     pub fn trend_color(&self, name: &str, base_color: Color) -> Color {
         match (self.trends.get(name), self.flash_state) {
             (Some(Trend::Up), true) => Color::LightGreen,
@@ -183,6 +232,7 @@ impl App {
         }
     }
 
+    /// Selects the next position.
     pub fn select_next(&mut self) {
         if let Some(portfolio) = &self.portfolio {
             if self.selected_position < portfolio.positions.len().saturating_sub(1) {
@@ -191,10 +241,12 @@ impl App {
         }
     }
 
+    /// Selects the previous position.
     pub fn select_previous(&mut self) {
         self.selected_position = self.selected_position.saturating_sub(1);
     }
 
+    /// Opens the list of purchases for the selected position.
     pub fn enter_edit_mode(&mut self) {
         if self.selected_portfolio_position().is_some() {
             self.mode = AppMode::PurchaseList;
@@ -202,19 +254,21 @@ impl App {
         }
     }
 
+    /// Closes the list or form and discards the input.
     pub fn exit_edit_mode(&mut self) {
         self.mode = AppMode::Normal;
         self.edit_input.clear();
         self.clear_purchase_inputs();
     }
 
-    /// Empty the date, quantity and price inputs of the purchase form.
+    /// Empties all fields of the purchase form.
     pub(super) fn clear_purchase_inputs(&mut self) {
         self.purchase_date_input.clear();
         self.purchase_quantity_input.clear();
         self.purchase_price_input.clear();
     }
 
+    /// Selects the next purchase.
     pub fn select_next_purchase(&mut self) {
         if let Some(position) = self.selected_portfolio_position() {
             // 0 = Add New, 1 to purchases.len() = existing purchases
@@ -224,16 +278,20 @@ impl App {
         }
     }
 
+    /// Selects the previous purchase.
     pub fn select_previous_purchase(&mut self) {
         self.selected_purchase = self.selected_purchase.saturating_sub(1);
     }
 
+    /// Opens an empty purchase form.
     pub fn enter_add_purchase_mode(&mut self) {
         self.mode = AppMode::AddPurchase;
         self.edit_field = EditField::Date;
         self.clear_purchase_inputs();
     }
 
+    /// Opens the form with the selected purchase. Does nothing if none is
+    /// selected.
     pub fn enter_edit_purchase_mode(&mut self) {
         let Some((_, purchase)) = self.selected_purchase_entry() else {
             return;
@@ -254,7 +312,7 @@ impl App {
         self.purchase_price_input = price.map(|p| p.to_string()).unwrap_or_default();
     }
 
-    /// The position under the cursor.
+    /// Returns the selected position.
     pub(super) fn selected_portfolio_position(&self) -> Option<&PortfolioPosition> {
         self.portfolio
             .as_ref()?
@@ -262,8 +320,10 @@ impl App {
             .get(self.selected_position)
     }
 
-    /// `(index in the file, purchase)` under the cursor. The list shows
-    /// "Add New" at 0, then the purchases newest first.
+    /// Returns the selected purchase and its index in the file.
+    ///
+    /// The list starts with a row for a new purchase. The others follow, newest
+    /// first.
     fn selected_purchase_entry(&self) -> Option<(usize, &Purchase)> {
         let purchases = self.selected_portfolio_position()?.purchases();
         purchases_newest_first(purchases)
@@ -271,6 +331,7 @@ impl App {
             .copied()
     }
 
+    /// Goes to the next field of the form.
     pub fn next_edit_field(&mut self) {
         self.edit_field = match self.edit_field {
             EditField::Date => EditField::Quantity,
@@ -279,6 +340,7 @@ impl App {
         };
     }
 
+    /// Goes to the previous field of the form.
     pub fn previous_edit_field(&mut self) {
         self.edit_field = match self.edit_field {
             EditField::Date => EditField::Price,
@@ -287,6 +349,7 @@ impl App {
         };
     }
 
+    /// Returns the text of the active field.
     pub fn current_input(&self) -> &str {
         match self.edit_field {
             EditField::Date => &self.purchase_date_input,
@@ -295,6 +358,7 @@ impl App {
         }
     }
 
+    /// Returns the text of the active field for editing.
     pub fn current_input_mut(&mut self) -> &mut String {
         match self.edit_field {
             EditField::Date => &mut self.purchase_date_input,
@@ -303,8 +367,9 @@ impl App {
         }
     }
 
-    /// The `(quantity, price)` of the purchase form; price 0.0 when left
-    /// empty (it is auto-filled later).
+    /// Checks the form and returns the quantity and the price.
+    ///
+    /// The price is 0 if the field is empty.
     fn validated_purchase_inputs(&self) -> Result<(f64, f64), ValidationError> {
         if self.purchase_date_input.trim().is_empty() {
             return Err(ValidationError::DateRequired);
@@ -348,30 +413,57 @@ impl App {
         Ok((quantity, price))
     }
 
-    /// Validate the form and write it with `save`. A write failure is shown
-    /// as an error popup but still closes the form.
+    /// Checks the form, writes it to the file with `save` and closes it.
+    ///
+    /// If the file cannot be written, the form is closed too and a message is
+    /// shown.
     fn save_purchase_form(
         &mut self,
         save: fn(&App, &str, f64, f64) -> Result<()>,
     ) -> Result<(), ValidationError> {
         let (quantity, price) = self.validated_purchase_inputs()?;
         if let Err(e) = save(self, &self.purchase_date_input, quantity, price) {
-            // File I/O errors aren't validation errors; show them instead.
+            // File I/O errors aren't validation errors. Show them instead.
             self.error_message = Some(format!("Failed to save: {e:#}"));
         }
         self.exit_edit_mode();
         Ok(())
     }
 
+    /// Writes the changed purchase to the portfolio file and closes the form.
+    ///
+    /// If the file cannot be written, [`App::error_message`] contains the
+    /// reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a field is not valid. The form stays open then.
     pub fn save_edited_purchase(&mut self) -> Result<(), ValidationError> {
         self.save_purchase_form(App::save_purchase_edit_to_file)
     }
 
+    /// Writes the new purchase to the portfolio file and closes the form.
+    ///
+    /// If the file cannot be written, [`App::error_message`] contains the
+    /// reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a field is not valid. The form stays open then.
     pub fn save_new_purchase(&mut self) -> Result<(), ValidationError> {
         self.save_purchase_form(App::save_purchase_to_file)
     }
 
-    fn update_position_in_file<F>(&self, sorted_position_index: usize, updater: F) -> Result<()>
+    /// Changes one position in the portfolio file with `updater`.
+    ///
+    /// `row` is its row in the table. The file is read again first, because
+    /// another program may have changed it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file is encrypted, cannot be read or written, or
+    /// does not contain exactly one matching position.
+    fn update_position_in_file<F>(&self, row: usize, updater: F) -> Result<()>
     where
         F: FnOnce(&mut Map<String, Value>) -> Result<()>,
     {
@@ -387,8 +479,8 @@ impl App {
         let Some(portfolio) = &self.portfolio else {
             bail!("No portfolio available");
         };
-        let Some(selected_position) = portfolio.positions.get(sorted_position_index) else {
-            bail!("Invalid sorted position index: {sorted_position_index}");
+        let Some(selected_position) = portfolio.positions.get(row) else {
+            bail!("Invalid sorted position index: {row}");
         };
 
         // Start from the current file, which another program may have changed.
@@ -423,6 +515,7 @@ impl App {
             .wrap_err_with(|| format!("failed to write to file: {}", self.data_file_path))
     }
 
+    /// Adds a purchase to the selected position in the file.
     pub(super) fn save_purchase_to_file(
         &self,
         date: &str,
@@ -447,6 +540,7 @@ impl App {
         })
     }
 
+    /// Changes the selected purchase in the file.
     pub(super) fn save_purchase_edit_to_file(
         &self,
         date: &str,
@@ -481,7 +575,7 @@ impl App {
     }
 }
 
-/// Purchases with their index in `purchases`, newest first as listed in the TUI.
+/// Returns each purchase with its index in `purchases`, newest first.
 pub(super) fn purchases_newest_first(purchases: &[Purchase]) -> Vec<(usize, &Purchase)> {
     let mut list: Vec<(usize, &Purchase)> = purchases.iter().enumerate().collect();
     list.sort_by(|a, b| {
@@ -492,8 +586,9 @@ pub(super) fn purchases_newest_first(purchases: &[Purchase]) -> Vec<(usize, &Pur
     list
 }
 
-/// Whether `json` from the portfolio file is `purchase`. The estimated price is
-/// not part of the file and is ignored.
+/// Returns `true` if `json` from the file is the same purchase.
+///
+/// The estimated price is ignored, because it is not in the file.
 fn is_recorded_as(json: &Value, purchase: &Purchase) -> bool {
     Purchase::deserialize(json).is_ok_and(|recorded| {
         recorded
@@ -504,12 +599,12 @@ fn is_recorded_as(json: &Value, purchase: &Purchase) -> bool {
     })
 }
 
-/// `value` as a JSON number, 0.0 when it is not finite.
+/// Converts a number to JSON. A number that is not finite becomes 0.
 fn json_number(value: f64) -> Value {
     json!(if value.is_finite() { value } else { 0.0 })
 }
 
-/// Persist `Price` only when the user entered one (> 0), otherwise drop it.
+/// Sets the price of a purchase, or removes it if it is not positive.
 fn set_purchase_price(purchase: &mut Map<String, Value>, price: f64) {
     if price > 0.0 {
         if let Some(num) = Number::from_f64(price) {
@@ -520,7 +615,7 @@ fn set_purchase_price(purchase: &mut Map<String, Value>, price: f64) {
     }
 }
 
-/// Set `Amount` to the total quantity of the position's purchases.
+/// Sets `Amount` to the sum of the purchase quantities.
 fn update_amount_from_purchases(position: &mut Map<String, Value>) {
     let total_quantity: f64 = position
         .get("Purchases")
@@ -543,7 +638,7 @@ enum PositionMatch {
     Id,
 }
 
-/// Compare a raw JSON position object with `pos`.
+/// Compares a raw JSON position object with `pos`.
 ///
 /// If both have an `Id`, only the id counts. Files written before ids existed
 /// are compared by name, ticker and asset class. Returns `None` if they are
@@ -1099,7 +1194,7 @@ mod tests {
         let app = with_file(&dir, &format!("[{{{FAKE}, \"Amount\": 3}}]"));
         app.save_purchase_to_file("2026-01-01", 2.0, f64::INFINITY)
             .unwrap();
-        // A non-finite price is not saved; the amount is the purchase total.
+        // A non-finite price is not saved. The amount is the purchase total.
         assert_eq!(
             saved_purchases(&dir.path().join("positions.json")),
             json!({"Amount": 2.0, "Purchases": [{"Date": "2026-01-01", "Quantity": 2.0}]})

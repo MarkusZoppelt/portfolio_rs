@@ -1,9 +1,16 @@
+//! The `agent` command.
+
 use crate::agent_skill::{skill_export, skill_path, skill_show};
 use crate::commands::defaulted_arg;
 use crate::workspace::init_agent_files;
 use clap::ArgMatches;
 use eyre::{bail, Result};
 
+/// Runs `agent init` or one of the `agent skill` commands.
+///
+/// # Errors
+///
+/// Returns an error if a file cannot be written.
 pub fn handle_agent(sub_matches: &ArgMatches) -> Result<()> {
     match sub_matches.subcommand() {
         Some(("init", init_matches)) => init_agent_files(

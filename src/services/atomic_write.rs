@@ -1,10 +1,12 @@
-//! Atomic portfolio file replacement with a single backup.
+//! Safe ways to write files with private data.
 //!
-//! [`write_atomic_with_backup`] writes a uniquely named temp file in the same
-//! directory as the target, fsyncs it, copies an existing target to
-//! `{path}.bak` (overwriting the previous backup), and renames the temp file
-//! over the target. Paths ending in `.gpg` are refused: decrypted portfolio
-//! content must never be written to disk.
+//! A file is replaced in one step. First the new content is written to a
+//! temporary file in the same directory, then that file is renamed. A crash
+//! leaves either the old or the new file, but never half of one.
+//!
+//! Encrypted portfolios are never written, because that would put decrypted
+//! data on the disk. All functions that replace a file refuse paths that end in
+//! `.gpg`.
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
@@ -13,19 +15,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eyre::{bail, eyre, Result, WrapErr};
 
-/// Sequence number mixed into temp names so concurrent writers in this process
-/// do not collide. Combined with the pid, names stay unique across processes.
+/// A counter that makes the names of temporary files unique within this
+/// process.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically replace `path` with `contents`, keeping a single `{path}.bak`.
+/// Replaces the file at `path` and keeps the old version as `<path>.bak`.
 ///
-/// The temp file is `.{filename}.tmp-{pid}-{counter}` in the same directory as
-/// `path`. A new file is created owner-only (0600 on unix). If `path` already
-/// exists, its permissions are applied to the new
-/// file and its previous contents are copied to `{path}.bak` (overwriting any
-/// earlier backup) before the rename. On error the temp file is removed.
+/// An existing backup is overwritten. The new file has the same permissions as
+/// the old one. If there was no file before, only the owner can read it on
+/// Unix.
 ///
-/// Refuses paths ending in `.gpg`.
+/// # Errors
+///
+/// Returns an error if `path` ends in `.gpg` or a file cannot be written. The
+/// original file stays unchanged then.
 pub fn write_atomic_with_backup(path: &Path, contents: &[u8]) -> Result<()> {
     if is_gpg_path(path) {
         bail!(
@@ -70,8 +73,15 @@ pub fn write_atomic_with_backup(path: &Path, contents: &[u8]) -> Result<()> {
     rename_into_place(&tmp_path, path, guard)
 }
 
-/// Atomically replace `path` with `contents` as an owner-only (0600) file,
-/// without a backup. For derived files such as the quote cache.
+/// Replaces the file at `path` without keeping a backup.
+///
+/// On Unix, only the owner can read the new file. Use this for files that can
+/// be created again, such as the quote cache.
+///
+/// # Errors
+///
+/// Returns an error if `path` ends in `.gpg` or the file cannot be written. The
+/// original file stays unchanged then.
 pub fn write_atomic_private(path: &Path, contents: &[u8]) -> Result<()> {
     if is_gpg_path(path) {
         bail!("refusing to write {}", path.display());
@@ -93,8 +103,7 @@ pub fn write_atomic_private(path: &Path, contents: &[u8]) -> Result<()> {
     rename_into_place(&tmp_path, path, guard)
 }
 
-/// Rename the written temp file over `path`, keep it (disarm `guard`) and
-/// sync the directory. On error `guard` removes the temp file.
+/// Moves the temporary file to `path`. If this fails, `guard` removes it.
 fn rename_into_place(tmp_path: &Path, path: &Path, mut guard: TempFileGuard) -> Result<()> {
     std::fs::rename(tmp_path, path).wrap_err_with(|| {
         format!(
@@ -108,9 +117,9 @@ fn rename_into_place(tmp_path: &Path, path: &Path, mut guard: TempFileGuard) -> 
     Ok(())
 }
 
-/// `OpenOptions` that create new files as owner-only (0600) on unix.
+/// Returns options that create files only the owner can read, on Unix.
 ///
-/// The mode only applies when a file is created; existing files keep theirs.
+/// The permissions of existing files do not change.
 pub(crate) fn private_options() -> OpenOptions {
     let mut options = OpenOptions::new();
     #[cfg(unix)]
@@ -121,9 +130,12 @@ pub(crate) fn private_options() -> OpenOptions {
     options
 }
 
-/// Create a new file at `path` with owner-only (0600) permissions on unix.
+/// Creates a file that only its owner can read, on Unix.
 ///
-/// Fails if `path` already exists, so existing files are never overwritten.
+/// # Errors
+///
+/// Returns an error if the file already exists or cannot be written. An
+/// existing file is never changed.
 pub fn write_new_private(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = private_options()
         .write(true)
@@ -160,14 +172,15 @@ fn temp_path_for(path: &Path, seq: u64) -> Result<PathBuf> {
     Ok(path.with_file_name(tmp_name))
 }
 
-/// Names tried before giving up on a unique temp file.
+/// How many names to try for a temporary file.
 const TEMP_ATTEMPTS: u32 = 128;
 
 fn create_temp_file(path: &Path) -> Result<(PathBuf, std::fs::File)> {
     create_temp_file_with(path, &mut || TEMP_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// [`create_temp_file`] with `next_seq` supplying the sequence numbers.
+/// Creates a temporary file next to `path`, with numbers from `next_seq` in its
+/// name.
 fn create_temp_file_with(
     path: &Path,
     next_seq: &mut dyn FnMut() -> u64,
@@ -214,7 +227,7 @@ fn copy_backup(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Open a file so that `sync_all` can flush it.
+/// Opens a file so that `sync_all` can flush it.
 ///
 /// `fsync` works on a read fd, which also covers a read-only backup: `fs::copy`
 /// preserves mode, so a read-only source would make a write-only reopen fail.
@@ -223,7 +236,7 @@ fn open_for_flush(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
 
-/// Open a file so that `sync_all` can flush it.
+/// Opens a file so that `sync_all` can flush it.
 ///
 /// `FlushFileBuffers` needs a handle with write access, and fails on a read-only
 /// one with "Access is denied". A read-only target can't be replaced on Windows
@@ -233,8 +246,9 @@ fn open_for_flush(path: &Path) -> std::io::Result<std::fs::File> {
     OpenOptions::new().write(true).open(path)
 }
 
-/// Best-effort: a failure here must not fail the write. The file rename has
-/// already committed the new contents.
+/// Makes sure that a renamed file survives a power loss.
+///
+/// Failures are ignored, because the new content is already in place.
 #[cfg(unix)]
 pub(crate) fn sync_parent_dir(path: &Path) {
     if let Ok(dir_file) = std::fs::File::open(parent_dir(path)) {
@@ -242,7 +256,7 @@ pub(crate) fn sync_parent_dir(path: &Path) {
     }
 }
 
-/// The directory holding `path` (`.` for a bare file name).
+/// Returns the directory of `path`, or `.` if it is only a file name.
 #[cfg(unix)]
 fn parent_dir(path: &Path) -> &Path {
     match path.parent() {
@@ -254,8 +268,7 @@ fn parent_dir(path: &Path) -> &Path {
 #[cfg(not(unix))]
 pub(crate) fn sync_parent_dir(_path: &Path) {}
 
-/// Removes the temp file unless [`TempFileGuard::disarm`] was called after a
-/// successful rename.
+/// Removes a temporary file unless [`TempFileGuard::disarm`] was called.
 struct TempFileGuard {
     path: PathBuf,
     armed: bool,

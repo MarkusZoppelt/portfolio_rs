@@ -1,8 +1,7 @@
-//! The real [`LiveData`]: the configured quote provider and Yahoo history.
+//! Loads real prices for the terminal UI.
 //!
-//! Excluded from coverage because both calls go to the network: unit tests
-//! leave `PORTFOLIO_RS_QUOTES` unset, which means Yahoo Finance. The TUI logic
-//! around them is tested with fixture data through the same trait.
+//! This file is excluded from the coverage gate (`*_io.rs`), because it uses
+//! the network. The code that works with the prices is tested with fixed ones.
 
 use std::time::Duration;
 
@@ -16,7 +15,7 @@ use crate::portfolio::Portfolio;
 use crate::services::portfolio_loader::create_live_portfolio;
 use crate::services::quotes::AnyProvider;
 
-/// Live data from `PORTFOLIO_RS_QUOTES` (Yahoo Finance by default).
+/// Prices from the quote source that the user selected.
 pub(super) struct ConfiguredLive;
 
 impl LiveData for ConfiguredLive {

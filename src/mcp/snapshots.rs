@@ -1,6 +1,9 @@
-//! Daily valuation snapshots (spec §4.4): `<data_dir>/<portfolio_id>/snapshots.jsonl`,
-//! one JSON object per line and per day. Written only by `portfolio_rs
-//! snapshot` (atomic replace, mode 0600); the MCP server only reads them.
+//! A history of portfolio values, with one snapshot per day.
+//!
+//! `portfolio_rs snapshot` writes the snapshots and the `get_performance` tool
+//! reads them. They are stored in the file
+//! `<data_dir>/<portfolio_id>/snapshots.jsonl`, with one JSON object per line.
+//! On Unix, only the owner can read it.
 
 use super::analytics;
 use crate::portfolio::Portfolio;
@@ -9,52 +12,65 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// One position in a [`Snapshot`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotPosition {
+    /// The id of the position.
     pub position_id: String,
-    /// cash | market | manual
+    /// Either `cash`, `market` or `manual`.
     pub kind: String,
+    /// The asset class.
     pub asset_class: String,
+    /// The number of units.
     pub quantity: f64,
+    /// The price in the currency of the quote.
     #[serde(default)]
     pub price: Option<f64>,
+    /// The currency of the price.
     #[serde(default)]
     pub price_currency: Option<String>,
+    /// The exchange rate from the currency of the price to the base currency.
     #[serde(default)]
     pub fx_rate: Option<f64>,
-    /// null when the position had no price or FX rate that day.
+    /// The value in the base currency. Null if it was not known that day.
     #[serde(default)]
     pub value_base: Option<f64>,
-    /// Net buys minus sells (base currency) dated on or before the snapshot
-    /// date, as the purchase list said when the snapshot was taken (Finance
-    /// B8). Lets `get_performance` notice a ledger edited afterwards.
+    /// All purchases minus all sales up to the date of the snapshot, in the
+    /// base currency.
+    ///
+    /// A different result later on shows that the purchases were edited since
+    /// then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_base: Option<f64>,
-    /// Whether the price or FX rate was stale (older than `--stale-after`)
-    /// when the snapshot was taken. Absent on lines written before it was
-    /// recorded; new lines always carry it.
+    /// Whether the price or the exchange rate was too old. Missing in old
+    /// snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<bool>,
 }
 
+/// The value of a portfolio on one day.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
-    /// YYYY-MM-DD (local date of the valuation).
+    /// The local date, `YYYY-MM-DD`.
     pub date: String,
+    /// The base currency.
     pub base_currency: String,
+    /// All positions.
     pub positions: Vec<SnapshotPosition>,
+    /// The value of all cash positions.
     pub cash_base: f64,
-    /// Sum of the known values; check `complete`.
+    /// The total value. If `complete` is false, it only covers positions whose
+    /// value was known.
     pub total_base: f64,
-    /// Always 0 for now: flows come from the purchases ledger at read time.
+    /// Always 0. Purchases and sales are read from the portfolio file instead.
     #[serde(default)]
     pub net_flows_base: f64,
-    /// Every position had a value.
+    /// Whether the value of every position was known.
     #[serde(default = "yes")]
     pub complete: bool,
-    /// complete | partial | stale
+    /// Either `complete`, `partial` or `stale`.
     #[serde(default = "complete_str")]
     pub data_status: String,
 }
@@ -66,14 +82,22 @@ fn complete_str() -> String {
     "complete".to_string()
 }
 
-/// The snapshot data dir: explicit > `PORTFOLIO_RS_DATA_DIR` >
-/// `<workspace>/portfolio/history` > `$XDG_DATA_HOME/portfolio_rs` >
-/// `~/.local/share/portfolio_rs`. Never the CWD.
+/// Returns the directory for snapshots.
+///
+/// The first of these that is set is used:
+///
+/// - The argument `explicit`.
+/// - The environment variable `PORTFOLIO_RS_DATA_DIR`.
+/// - The directory `portfolio/history` in `workspace`.
+/// - The directory `portfolio_rs` in `$XDG_DATA_HOME`.
+/// - The directory `~/.local/share/portfolio_rs`.
+///
+/// Returns `None` if none of them is set and there is no home directory.
 pub fn data_dir(explicit: Option<&Path>, workspace: Option<&Path>) -> Option<PathBuf> {
     data_dir_with(explicit, workspace, |k| std::env::var_os(k))
 }
 
-/// [`data_dir`] with the environment lookup injected.
+/// Returns the directory for snapshots, with environment variables from `env`.
 fn data_dir_with(
     explicit: Option<&Path>,
     workspace: Option<&Path>,
@@ -95,15 +119,25 @@ fn data_dir_with(
     var("HOME").map(|h| PathBuf::from(h).join(".local/share/portfolio_rs"))
 }
 
+/// Returns the path of the snapshot file of a portfolio.
 pub fn snapshots_path(data_dir: &Path, portfolio_id: &str) -> PathBuf {
     data_dir.join(portfolio_id).join("snapshots.jsonl")
 }
 
-/// Read all snapshots, sorted by date. A missing file is an empty history;
-/// unreadable lines are skipped and counted.
-/// Strict `YYYY-MM-DD` (Finance B5): exactly ten ASCII characters, digits
-/// and two dashes, and a real calendar day. Rejects `2026-10-17T00:00:00`,
-/// `+2026-10-17`, ` 2026-10-17` and `2026-1-7`.
+/// Parses a date that is written exactly as `YYYY-MM-DD`.
+///
+/// Snapshots are compared by the text of their date, so other spellings would
+/// be sorted wrong. Returns `None` for these and for days that do not exist.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::mcp::snapshots::strict_date;
+///
+/// assert!(strict_date("2026-01-07").is_some());
+/// assert!(strict_date("2026-1-7").is_none());
+/// assert!(strict_date("2026-02-30").is_none());
+/// ```
 pub fn strict_date(s: &str) -> Option<chrono::NaiveDate> {
     let b = s.as_bytes();
     let shape = b.len() == 10
@@ -120,32 +154,39 @@ pub fn strict_date(s: &str) -> Option<chrono::NaiveDate> {
     chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
-/// What `upsert` did with the new line.
+/// What [`upsert`] did with a snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upsert {
+    /// The snapshot was written.
     Written,
-    /// The new snapshot was incomplete and a complete one for the same day
-    /// already exists, so the file was left alone (Finance B4).
+    /// Nothing was written, because the file already has a complete snapshot
+    /// for that day and the new one is incomplete.
     KeptComplete,
 }
 
-/// A snapshot line left out by [`read`], with the reason.
+/// A line of the snapshot file that cannot be used.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkippedLine {
-    /// 1-based line number in snapshots.jsonl.
+    /// The number of the line, starting at 1.
     pub line: usize,
-    /// bad_json | bad_date | total_base_null | incomplete_line |
-    /// negative_value | total_mismatch
+    /// The reason as a stable code.
+    ///
+    /// - `bad_json`: The line is not valid JSON.
+    /// - `bad_date`: The date is missing or not written as `YYYY-MM-DD`.
+    /// - `total_base_null`: The total is null.
+    /// - `incomplete_line`: Another field is missing or has the wrong type.
+    /// - `negative_value`: A value is negative or not a number.
+    /// - `total_mismatch`: The total is not the sum of the positions.
     pub reason: &'static str,
-    /// The line's date when it could be read.
+    /// The date of the line, if it has one.
     pub date: Option<String>,
 }
 
-/// Largest accepted gap between `totalBase` and the sum of the positions'
-/// `valueBase` (rounding to cents per position).
+/// How far the total of a snapshot may be from the sum of its positions,
+/// because of rounding.
 pub const TOTAL_TOLERANCE: f64 = 0.05;
 
-/// Parse one line of the snapshot file.
+/// Parses one line of the snapshot file.
 ///
 /// The error contains the reason, as in [`SkippedLine::reason`], and the date
 /// of the line if it has one.
@@ -162,8 +203,10 @@ fn parse_line(line: &str) -> Result<Snapshot, (&'static str, Option<String>)> {
     }
 }
 
-/// Parse every line; lines that are not a snapshot with a strict date are
-/// returned as skipped. No plausibility checks (see [`validate`]).
+/// Parses all lines, and returns the valid snapshots and the lines that do not
+/// parse.
+///
+/// This does not check whether the values make sense. See [`validate`].
 fn parse(text: &str) -> (Vec<(usize, Snapshot)>, Vec<SkippedLine>) {
     let mut ok = Vec::new();
     let mut bad = Vec::new();
@@ -180,8 +223,10 @@ fn parse(text: &str) -> (Vec<(usize, Snapshot)>, Vec<SkippedLine>) {
     (ok, bad)
 }
 
-/// Why a parsed snapshot is implausible (Finance N2): a negative position
-/// value, or a `totalBase` that is not the sum of the position values.
+/// Checks whether the values of a snapshot make sense.
+///
+/// Returns the code of the problem, or `None` if there is none. See
+/// [`SkippedLine::reason`] for the codes.
 pub fn validate(s: &Snapshot) -> Option<&'static str> {
     if s.positions
         .iter()
@@ -208,9 +253,11 @@ fn sort_dedup(mut out: Vec<Snapshot>) -> Vec<Snapshot> {
     out
 }
 
-/// Snapshots sorted by date (one per day, the last line wins) and the
-/// skipped lines: unreadable (bad JSON, a missing field such as a null
-/// `totalBase`, a non-strict date) or implausible ([`validate`]).
+/// Reads a snapshot file.
+///
+/// Returns the snapshots, sorted by date, and the lines that cannot be used. If
+/// a day has several snapshots, only the last one is returned. A missing file
+/// has no snapshots.
 pub fn read(path: &Path) -> (Vec<Snapshot>, Vec<SkippedLine>) {
     let Ok(bytes) = std::fs::read(path) else {
         return (Vec::new(), Vec::new());
@@ -233,7 +280,10 @@ pub fn read(path: &Path) -> (Vec<Snapshot>, Vec<SkippedLine>) {
     (sort_dedup(out), bad)
 }
 
-/// Build today's (or `date`'s) snapshot from a valued portfolio.
+/// Creates a snapshot of `portfolio`.
+///
+/// `base` is the base currency and `date` the local date as `YYYY-MM-DD`.
+/// `stale` tells whether any price is too old.
 pub fn from_portfolio(portfolio: &Portfolio, base: &str, date: &str, stale: bool) -> Snapshot {
     let (rows, _, _) =
         analytics::position_rows(portfolio, base, true, None, super::dto::SortBy::Name);
@@ -296,11 +346,12 @@ pub fn from_portfolio(portfolio: &Portfolio, base: &str, date: &str, stale: bool
     }
 }
 
+/// Rounds a number to two decimal places.
 pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// Write `snap` to the snapshot file at `path`, replacing an earlier snapshot
+/// Writes `snap` to the snapshot file at `path`, replacing an earlier snapshot
 /// of the same day.
 ///
 /// All other lines stay exactly as they are, even if [`read`] skips them. The
@@ -323,7 +374,7 @@ pub fn upsert(path: &Path, snap: &Snapshot) -> Result<Upsert> {
         .parent()
         .ok_or_else(|| eyre::eyre!("bad snapshot path"))?;
     // Directories this call creates (the data dir and its parents too) get
-    // 0700; existing ones keep their mode, except the per-portfolio dir.
+    // 0700. Existing ones keep their mode, except the per-portfolio dir.
     let created: Vec<PathBuf> = dir
         .ancestors()
         .take_while(|d| !d.as_os_str().is_empty() && !d.exists())
@@ -445,7 +496,7 @@ mod tests {
         assert_eq!(all.len(), 1);
     }
 
-    /// Finance N2: negative values and a total off the positions' sum.
+    /// Negative values and a total off the positions' sum.
     #[test]
     fn validate_flags_implausible_snapshots() {
         let mut s = snap("2026-01-01", 10.0);
@@ -458,7 +509,7 @@ mod tests {
         assert_eq!(validate(&s), Some("negative_value"));
     }
 
-    /// Finance B4: an incomplete snapshot never replaces a complete one.
+    /// An incomplete snapshot never replaces a complete one.
     #[test]
     fn incomplete_snapshot_keeps_same_day_complete_one() {
         let dir = tempfile::tempdir().unwrap();
@@ -474,7 +525,7 @@ mod tests {
         let (all, _) = read(&path);
         assert_eq!(all[0].total_base, 1.0);
         assert!(all[0].complete);
-        // A complete one still replaces; an incomplete one replaces an incomplete one.
+        // A complete one still replaces. An incomplete one replaces an incomplete one.
         assert_eq!(
             upsert(&path, &snap("2026-01-02", 2.0)).unwrap(),
             Upsert::Written
@@ -588,15 +639,15 @@ mod tests {
             data_dir_with(None, None, env(home)),
             p("/home/u/.local/share/portfolio_rs")
         );
-        // Empty values count as unset; nothing set means no data dir at all.
+        // Empty values count as unset. Nothing set means no data dir at all.
         assert_eq!(data_dir_with(None, None, env(&[("HOME", "")])), None);
         assert_eq!(data_dir_with(None, None, env(&[])), None);
         // The real environment is consulted first-hand for an explicit dir.
         assert_eq!(data_dir(Some(Path::new("/x")), None), p("/x"));
     }
 
-    /// Blank lines are ignored; a line missing a field is `bad_date` when
-    /// its date is not strict and `incomplete_line` otherwise; optional
+    /// Blank lines are ignored. A line missing a field is `bad_date` when
+    /// its date is not strict and `incomplete_line` otherwise. Optional
     /// fields default (an old line is complete); the last line for a day wins.
     #[test]
     fn read_classifies_lines_and_defaults_old_fields() {

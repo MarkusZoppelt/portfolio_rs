@@ -1,27 +1,27 @@
-//! Local HTTP API server backed by Axum.
+//! A local HTTP server for portfolio data.
 //!
-//! Exposes portfolio data over JSON endpoints for scripts, agents, and
-//! external clients on the same machine.
+//! Scripts, AI agents and other programs on the same machine can use it to read
+//! and change a portfolio. All answers are JSON. `docs/http-api.md` describes
+//! the endpoints.
 //!
 //! # Security
 //!
-//! The server is intended for local use only. [`run_server`] always applies
-//! [`ApiGuard`]:
+//! The server is only meant for local use. [`run_server`] protects it in two
+//! ways:
 //!
-//! - **Host allowlist:** requests must carry `Host: localhost:<port>`,
-//!   `127.0.0.1:<port>` or `[::1]:<port>` (blocks DNS rebinding). Anything
-//!   else gets `421 Misdirected Request`.
-//! - **Optional bearer token:** with `--token-file`, a random token is written
-//!   to that file (mode 0600, never logged) and every `/api/*` request needs
-//!   `Authorization: Bearer <token>` (`401` otherwise). `/health` stays open.
+//! - A request must be addressed to `localhost`, `127.0.0.1` or `[::1]`. All
+//!   others get the status 421. This keeps websites from reaching the server
+//!   through the user's browser.
+//! - If [`ServerConfig::token_file`] is set, every request to `/api` needs the
+//!   token in that file. All others get the status 401.
 //!
-//! [`run_server`] warns loudly when binding to a non-loopback address.
+//! A router from [`create_router`] has none of this protection. Use
+//! [`create_guarded_router`] if you run your own server.
 //!
 //! # Persistence
 //!
-//! Position mutations (`POST`/`PUT`/`DELETE`) are persisted back to the
-//! portfolio file, except for `.gpg` files, which are never rewritten:
-//! changes to encrypted portfolios stay in memory for the server's lifetime.
+//! Each change to a position is saved to the portfolio file. Encrypted files
+//! are never written. Changes to them are lost when the server stops.
 
 use std::sync::Arc;
 
@@ -49,34 +49,42 @@ use crate::state::{
 };
 use crate::validate::ValidationReport;
 
-/// Configuration for [`run_server`].
+/// The settings for [`run_server`].
 pub struct ServerConfig {
-    /// Host to bind to. Anything other than loopback triggers a warning.
+    /// The address to listen on. The server prints a warning if it can be
+    /// reached from other machines.
     pub host: String,
-    /// Port to bind to.
+    /// The port to listen on. 0 selects any free port.
     pub port: u16,
-    /// Raw positions JSON to serve.
+    /// The positions as JSON text.
     pub positions_json: String,
-    /// Backing portfolio file for persistence, if any.
+    /// The portfolio file for saving changes. Without one, changes are kept in
+    /// memory.
     pub file_path: Option<String>,
-    /// Optional policy file enabling `/api/review` and `/api/simulate`.
+    /// The policy file. Without one, `/api/review` and `/api/simulate` return
+    /// an error.
     pub policy_file: Option<String>,
-    /// Display currency.
+    /// The base currency.
     pub currency: String,
-    /// When set, generate a bearer token into this file (mode 0600) and
-    /// require it on every `/api/*` request.
+    /// The file for a new access token. Without one, no token is needed.
     pub token_file: Option<std::path::PathBuf>,
 }
 
-/// Shared handler state.
+/// The data that all request handlers share.
 #[derive(Clone)]
 pub struct ApiState {
+    /// The open portfolio.
     pub inner: Arc<AppState>,
 }
 
 impl ApiState {
-    /// Build the state and perform the initial quote fetch so the server
-    /// never responds with an empty portfolio while still starting up.
+    /// Loads the positions, their prices and the policy.
+    ///
+    /// The quote source comes from [`AnyProvider::configured`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy file is not valid.
     pub async fn new(
         positions_json: String,
         file_path: Option<String>,
@@ -93,9 +101,16 @@ impl ApiState {
         .await
     }
 
-    /// Like [`ApiState::new`] with an explicit quote provider. With a data
-    /// file the provider reads that file's quote cache (as written by
-    /// `portfolio_rs mcp`), read-only: the API never writes the cache.
+    /// Loads the positions, their prices and the policy, with prices from
+    /// `quotes`.
+    ///
+    /// If the MCP server left a quote cache next to the portfolio file, it is
+    /// used for prices that cannot be loaded. The HTTP server never changes
+    /// that file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy file is not valid.
     pub async fn with_quotes(
         positions_json: String,
         file_path: Option<String>,
@@ -117,8 +132,10 @@ impl ApiState {
     }
 }
 
-/// Wrap `quotes` in a read-only view of the data file's quote cache (never
-/// next to an encrypted file, never around a fixture).
+/// Adds the quote cache of the portfolio file to `quotes`, without writing to
+/// it.
+///
+/// Fixtures and encrypted portfolios do not use a cache.
 fn read_only_cache(quotes: AnyProvider, file_path: Option<&str>) -> AnyProvider {
     let path = file_path
         .filter(|f| !f.ends_with(".gpg"))
@@ -135,11 +152,14 @@ fn read_only_cache(quotes: AnyProvider, file_path: Option<&str>) -> AnyProvider 
     }
 }
 
-/// JSON error response used by every endpoint.
+/// An error response. The body is `{"error": "<message>"}`.
 #[derive(Debug)]
 pub enum ApiError {
+    /// The position does not exist. Status 404.
     NotFound(String),
+    /// The request cannot be processed. Status 400.
     BadRequest(String),
+    /// Something failed on the server. Status 500.
     Internal(String),
 }
 
@@ -154,7 +174,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Convert an [`AppState`] position error to an HTTP error.
+/// Converts an [`AppState`] position error to an HTTP error.
 ///
 /// An unusable value becomes 400 and an unknown position becomes 404. Every
 /// other error becomes 500.
@@ -168,7 +188,7 @@ fn map_position_error(e: eyre::Report) -> ApiError {
     }
 }
 
-/// `{id}` is a stable `pos_…` id, or a legacy array index.
+/// Parses the `{id}` part of a URL. See [`PositionKey::parse`].
 fn position_key(raw: &str) -> Result<PositionKey, ApiError> {
     PositionKey::parse(raw).ok_or_else(|| {
         ApiError::BadRequest("position id must be a pos_ id or an index".to_string())
@@ -183,7 +203,9 @@ fn internal(e: eyre::Report) -> ApiError {
     ApiError::Internal(format!("{e:#}"))
 }
 
-/// Build the API router around an initialized [`ApiState`].
+/// Creates the routes of the API without any access control.
+///
+/// [`create_guarded_router`] adds it.
 pub fn create_router(state: ApiState) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -206,8 +228,8 @@ pub fn create_router(state: ApiState) -> Router {
         .with_state(state)
 }
 
-/// Request guard applied by [`run_server`]: Host allowlist plus optional
-/// bearer token. See the module docs.
+/// Decides which requests may reach the API. See the
+/// [module docs](self#security).
 #[derive(Clone, Debug)]
 pub struct ApiGuard {
     allowed_hosts: Vec<String>,
@@ -215,7 +237,10 @@ pub struct ApiGuard {
 }
 
 impl ApiGuard {
-    /// Allow only `localhost`, `127.0.0.1` and `[::1]` on `port`.
+    /// Allows requests to this machine on `port`.
+    ///
+    /// With a `token`, requests to `/api` also need it in their `Authorization`
+    /// header.
     pub fn new(port: u16, token: Option<String>) -> Self {
         let allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
             .iter()
@@ -281,7 +306,7 @@ async fn guard_middleware(
     next.run(request).await
 }
 
-/// [`create_router`] with an [`ApiGuard`] in front of every route.
+/// Creates the routes of the API and protects them with `guard`.
 pub fn create_guarded_router(state: ApiState, guard: ApiGuard) -> Router {
     create_router(state).layer(middleware::from_fn_with_state(
         Arc::new(guard),
@@ -289,8 +314,14 @@ pub fn create_guarded_router(state: ApiState, guard: ApiGuard) -> Router {
     ))
 }
 
-/// Generate a random bearer token and write it to `path` with mode 0600,
-/// replacing any previous token file. The token is never printed.
+/// Creates a random access token and writes it to `path`.
+///
+/// An existing file is replaced. On Unix, only the owner can read the new one.
+/// The token is returned and never printed.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be replaced or written.
 pub fn write_token_file(path: &std::path::Path) -> Result<String> {
     let token = format!(
         "{}{}",
@@ -311,7 +342,12 @@ fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
-/// Start the HTTP API server and serve until interrupted.
+/// Starts the server and runs it until the process is stopped.
+///
+/// # Errors
+///
+/// Returns an error if the policy or token file cannot be used, or if the port
+/// is not available.
 pub async fn run_server(config: ServerConfig) -> Result<()> {
     serve_until(
         config,
@@ -321,21 +357,19 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     .await
 }
 
-/// A future that, once complete, stops the server gracefully.
+/// A future that stops the server when it completes.
 type Shutdown = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
-/// Builds the [`Shutdown`] future, given the bound address.
+/// Creates the [`Shutdown`] future for the address of the server.
 type ShutdownFor = Box<dyn FnOnce(std::net::SocketAddr) -> Shutdown + Send>;
 
-/// [`run_server`]'s shutdown: never, the server runs until interrupted.
+/// Never stops the server.
 fn serve_forever(_bound: std::net::SocketAddr) -> Shutdown {
     Box::pin(std::future::pending())
 }
 
-/// [`run_server`] with an explicit quote provider, serving until the
-/// future `shutdown` returns for the bound address completes.
-///
-/// The Host allowlist uses the bound port, so port 0 (any free port) works.
+/// Runs the server with prices from `quotes` until the future from `shutdown`
+/// completes.
 async fn serve_until(
     config: ServerConfig,
     quotes: AnyProvider,
@@ -387,8 +421,7 @@ async fn serve_until(
     Ok(())
 }
 
-/// Persist after a successful mutation, unless the portfolio is `.gpg`-backed
-/// (which is never rewritten) or purely in-memory.
+/// Saves the portfolio after a change, if it has a file that may be written.
 async fn persist(state: &ApiState) -> Result<(), ApiError> {
     if state.inner.can_save().await {
         state.inner.save().await.map_err(internal)?;
@@ -533,7 +566,7 @@ mod tests {
         }
     }
 
-    /// One HTTP/1.1 request over a fresh connection; the raw response.
+    /// One HTTP/1.1 request over a fresh connection. The raw response.
     async fn http(addr: std::net::SocketAddr, host: &str, path: &str, token: &str) -> String {
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let request = format!(

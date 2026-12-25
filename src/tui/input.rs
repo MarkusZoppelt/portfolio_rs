@@ -1,19 +1,20 @@
-//! Key handling: pure state transitions on [`App`].
+//! Handles key presses.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 
 use super::{App, AppMode, EditField, Tab};
 
-/// What the event loop must do after a key was handled.
+/// What the event loop has to do after a key press.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Action {
-    /// Nothing beyond the state change already made.
+    /// Nothing.
     None,
-    /// Re-read the portfolio file and revalue it with live quotes.
+    /// Read the portfolio file again and load new prices.
     Reload,
 }
 
-/// Apply `key` to `app`. Only key presses count; repeats and releases are ignored.
+/// Changes the state of `app` for a key press. Repeated and released keys are
+/// ignored.
 pub(super) fn handle_key(app: &mut App, key: KeyEvent) -> Action {
     if key.kind != KeyEventKind::Press {
         return Action::None;
@@ -64,7 +65,7 @@ fn handle_purchase_list_key(app: &mut App, code: KeyCode) {
     }
 }
 
-/// Keys of the add and edit purchase forms.
+/// Handles a key in the purchase form.
 fn handle_form_key(app: &mut App, code: KeyCode) -> Action {
     match code {
         KeyCode::Esc => {
@@ -103,7 +104,7 @@ fn date_digits(input: &str) -> String {
     input.chars().filter(char::is_ascii_digit).collect()
 }
 
-/// Format up to eight digits as `YYYY-MM-DD` while the user is typing.
+/// Formats up to eight digits as `YYYY-MM-DD` while the user is typing.
 ///
 /// A dash appears as soon as the year or the month is complete, so `2025`
 /// becomes `2025-`.
@@ -118,9 +119,10 @@ fn format_partial_date(digits: &str) -> String {
     out
 }
 
-/// Type `c` into the focused form field. Dates take digits only and get
-/// their dashes automatically (`YYYY-MM-DD`); quantity and price take digits
-/// and one decimal point.
+/// Adds a character to the active field if it is allowed there.
+///
+/// A date accepts only digits. Quantity and price also accept one decimal
+/// point.
 fn type_form_char(app: &mut App, c: char) {
     match app.edit_field {
         EditField::Date if c.is_ascii_digit() => {
@@ -296,7 +298,7 @@ mod tests {
         assert_eq!(app.purchase_date_input, "2026-06-01");
     }
 
-    /// None of these may reach the file; the last one used to make it unloadable.
+    /// None of these may reach the file. The last one used to make it unloadable.
     #[test]
     fn unusable_input_is_rejected_and_leaves_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();

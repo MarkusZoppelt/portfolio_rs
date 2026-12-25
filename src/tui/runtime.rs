@@ -1,5 +1,6 @@
-//! The TUI event loop and its background refresh tasks, with live data and
-//! terminal events injected so they run under test.
+//! The event loop and the background tasks of the terminal UI.
+//!
+//! Prices and events are passed in, so that tests can replace them.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -20,14 +21,14 @@ use super::render::ui;
 use super::{App, DisabledComponents, NetworkStatus, Tab};
 use crate::portfolio::Portfolio;
 
-/// How long start-up waits for the growth chart before showing the TUI.
+/// How long to wait for the chart before the screen opens without it.
 const INITIAL_SERIES_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often the background task revalues the portfolio.
+/// How often to load new prices.
 pub(super) const PORTFOLIO_REFRESH: Duration = Duration::from_secs(5);
-/// How often the background task rebuilds the growth chart.
+/// How often to calculate the chart again.
 pub(super) const HISTORY_REFRESH: Duration = Duration::from_secs(15);
 
-/// Everything `run_tui` needs to know before the terminal opens.
+/// Everything that is needed to start.
 pub(super) struct Launch {
     pub(super) portfolio: Portfolio,
     pub(super) currency: String,
@@ -37,8 +38,9 @@ pub(super) struct Launch {
     pub(super) disabled_components: Vec<String>,
 }
 
-/// The initial [`App`]: validated components, the start tab, and the growth
-/// chart if it can be computed within [`INITIAL_SERIES_TIMEOUT`].
+/// Creates the initial state.
+///
+/// The chart is missing if it takes longer than [`INITIAL_SERIES_TIMEOUT`].
 pub(super) async fn prepare_app<L: LiveData>(
     live: &L,
     launch: Launch,
@@ -70,7 +72,7 @@ pub(super) async fn prepare_app<L: LiveData>(
     Ok(app)
 }
 
-/// `positions_str` valued with live quotes, sorted by value for display.
+/// Loads the prices for a portfolio and sorts it by value.
 async fn sorted_portfolio<L: LiveData>(
     live: &L,
     positions_str: String,
@@ -80,8 +82,8 @@ async fn sorted_portfolio<L: LiveData>(
     (portfolio, network_status)
 }
 
-/// One background revaluation: the latest file content, or `fallback` when
-/// the file cannot be read.
+/// Reads the portfolio file and loads new prices. Uses `fallback` if the file
+/// cannot be read.
 pub(super) async fn poll_portfolio<L: LiveData>(
     live: &L,
     path: &Path,
@@ -91,7 +93,7 @@ pub(super) async fn poll_portfolio<L: LiveData>(
     sorted_portfolio(live, positions_str).await
 }
 
-/// One background chart rebuild from the latest file; `None` when the file
+/// Reads the portfolio file and calculates the chart. Returns `None` if the file
 /// cannot be read.
 pub(super) async fn poll_history<L: LiveData>(
     live: &L,
@@ -103,7 +105,7 @@ pub(super) async fn poll_history<L: LiveData>(
     Some(compute_weekly_series_batch(&portfolio, live, now).await)
 }
 
-/// Re-read the portfolio file, revalue it and rebuild the chart now.
+/// Reads the portfolio file again, and updates the prices and the chart.
 pub(super) async fn reload<L: LiveData>(app: &mut App, live: &L, now: DateTime<Utc>) {
     if let Ok(positions_str) = std::fs::read_to_string(&app.data_file_path) {
         app.positions_str = positions_str;
@@ -114,9 +116,10 @@ pub(super) async fn reload<L: LiveData>(app: &mut App, live: &L, now: DateTime<U
     app.apply_refresh(portfolio, network_status);
 }
 
-/// Start the background tasks that keep `app` fresh: a revaluation every
-/// `portfolio_every` and a chart rebuild every `history_every`. Each task
-/// stops once `app` drops its receiver.
+/// Starts the tasks that keep `app` up to date.
+///
+/// They update the portfolio every `portfolio_every` and the chart every
+/// `history_every`, until `app` is dropped.
 pub(super) fn spawn_background<L: LiveData>(
     app: &mut App,
     live: Arc<L>,
@@ -156,13 +159,14 @@ pub(super) fn spawn_background<L: LiveData>(
     (portfolio_task, history_task)
 }
 
-/// The error for a frame the terminal failed to draw.
+/// Creates the error for a failed attempt to draw the screen.
 fn draw_error(error: impl std::fmt::Debug) -> eyre::Report {
     eyre!("failed to draw terminal frame: {error:?}")
 }
 
-/// Draw, apply background updates and handle one event per iteration until
-/// the user quits. `next_event` returns `None` when no event is pending.
+/// Draws the screen and handles events until the user quits.
+///
+/// `next_event` returns `None` if nothing has happened.
 pub(super) async fn run_app<B: Backend, L: LiveData>(
     terminal: &mut Terminal<B>,
     app: &mut App,
@@ -215,7 +219,7 @@ mod tests {
         ))))
     }
 
-    /// Events served in order; quits once the script runs out.
+    /// Events served in order. Quits once the script runs out.
     fn script(events: Vec<io::Result<Option<Event>>>) -> impl FnMut() -> io::Result<Option<Event>> {
         let mut events = events.into_iter();
         move || events.next().unwrap_or_else(|| key('q'))
@@ -255,7 +259,7 @@ mod tests {
         assert_eq!(app.portfolio.as_ref().unwrap().positions.len(), 4);
         assert_eq!(app.positions_str, POSITIONS);
 
-        // No purchases, no chart; the default tab.
+        // No purchases, no chart. The default tab.
         let app = prepare_app(&FixtureLive::new(), launch("[]", path, &[]), now())
             .await
             .unwrap();

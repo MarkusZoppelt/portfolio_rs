@@ -1,9 +1,9 @@
-//! Persistent application configuration.
+//! The user's settings.
 //!
-//! `AppConfig` is the single source of truth for user-level settings used by
-//! the CLI, TUI, and HTTP API. It is stored by `confy` under the
-//! application's config directory and is versioned so future migrations are
-//! straightforward.
+//! [`AppConfig`] is shared by the command line, the terminal UI, the HTTP API
+//! and external GUIs. It is stored as a YAML file in the user's configuration
+//! directory. The file has a version number, so that later releases can convert
+//! older files.
 
 use eyre::{eyre, Result, WrapErr};
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,11 @@ const APP_NAME: &str = "portfolio";
 const CONFIG_NAME: &str = "config";
 const CURRENT_CONFIG_VERSION: u32 = 1;
 
-/// Placeholder default from the legacy config. We treat it as unset.
+/// The example path that old versions wrote to a new config file. It counts as
+/// not set.
 const LEGACY_PLACEHOLDER_FILE: &str = "/home/Joe/portfolio.json";
 
-/// Write `cfg` to `path` with owner-only permissions on unix.
+/// Writes `cfg` to `path`. On Unix, only the owner can read the file.
 fn store_private(path: &Path, cfg: &AppConfig) -> Result<()> {
     #[cfg(unix)]
     {
@@ -30,7 +31,7 @@ fn store_private(path: &Path, cfg: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-/// Legacy configuration shape before versioned `AppConfig`.
+/// The config format before [`AppConfig`] had a version.
 #[derive(Debug, Serialize, Deserialize)]
 struct LegacyConfig {
     pub portfolio_file: String,
@@ -46,17 +47,19 @@ impl Default for LegacyConfig {
     }
 }
 
+/// How the user organizes their data.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AppMode {
-    /// Single positions.json file, no workspace directories.
+    /// A single positions file.
     #[default]
     Simple,
-    /// Full workspace with portfolio/policy.toml, diary, decisions, etc.
+    /// A directory with a positions file, a policy, a diary and more.
     Workspace,
 }
 
 impl AppMode {
+    /// Returns the mode as lowercase text, as in the config file.
     pub fn as_str(&self) -> &'static str {
         match self {
             AppMode::Simple => "simple",
@@ -65,16 +68,32 @@ impl AppMode {
     }
 }
 
+/// The settings of the application.
+///
+/// Use [`AppConfig::load`] to read them and [`AppConfig::save`] to write them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// The version of the config format.
     pub version: u32,
+    /// The base currency for totals, such as `EUR`.
     pub currency: String,
+    /// The color theme for graphical user interfaces.
     pub theme: ThemeMode,
+    /// Whether the user last opened a single file or a workspace.
     pub last_mode: AppMode,
+    /// The portfolio file to open if no other is given. Not set in workspace
+    /// mode.
     pub portfolio_file: Option<String>,
+    /// The workspace directory. Not set in simple mode.
     pub workspace_dir: Option<String>,
+    /// The URL of the language model service that a GUI may use.
     pub llm_provider_url: Option<String>,
+    /// The secret key for the language model service.
+    ///
+    /// Never show or log this value.
+    /// [`AppConfigDto`](crate::state::AppConfigDto) leaves it out.
     pub llm_api_key: Option<String>,
+    /// The name of the language model.
     pub llm_model: Option<String>,
 }
 
@@ -94,10 +113,10 @@ impl Default for AppConfig {
     }
 }
 
-/// Configured base currency, read without side effects.
+/// Returns the base currency from the config file.
 ///
-/// Unlike [`AppConfig::load`], this never creates, migrates, or writes the
-/// config file. Returns `"EUR"` when no config file exists or it cannot be read.
+/// Unlike [`AppConfig::load`], this never creates or changes the file. Returns
+/// `EUR` if the file does not exist or cannot be read.
 pub fn configured_base_currency() -> String {
     config_file_path()
         .ok()
@@ -105,8 +124,10 @@ pub fn configured_base_currency() -> String {
         .unwrap_or_else(|| "EUR".to_string())
 }
 
-/// The non-empty currency of the config file at `path`, if it exists and
-/// parses. Never creates the file.
+/// Returns the currency in the config file at `path`.
+///
+/// Returns `None` if the file does not exist, does not parse or has an empty
+/// currency.
 fn base_currency_at(path: &Path) -> Option<String> {
     if !path.is_file() {
         return None;
@@ -115,13 +136,13 @@ fn base_currency_at(path: &Path) -> Option<String> {
     Some(cfg.currency).filter(|c| !c.trim().is_empty())
 }
 
-/// Where confy keeps the config file (under the user config dir).
+/// Returns the default path of the config file.
 fn config_file_path() -> Result<PathBuf> {
     confy::get_configuration_file_path(APP_NAME, CONFIG_NAME)
         .wrap_err("failed to get configuration file path")
 }
 
-/// `path` as a string; errors on invalid UTF-8.
+/// Converts `path` to a string. Fails if it is not valid UTF-8.
 fn path_to_utf8(path: &Path) -> Result<String> {
     path.to_str()
         .map(String::from)
@@ -129,16 +150,25 @@ fn path_to_utf8(path: &Path) -> Result<String> {
 }
 
 impl AppConfig {
-    /// Load the config from disk, migrating from older formats if needed.
+    /// Loads the config file.
     ///
-    /// A missing file is created with defaults. A file that exists but cannot
-    /// be parsed (as the current or the legacy format) is an error and is left
-    /// untouched, so settings such as `llm_api_key` are never wiped.
+    /// A missing file is created with default values. A file in an older format
+    /// is converted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, parsed or written. A file
+    /// that does not parse stays unchanged, so that settings such as the API
+    /// key are never lost.
     pub fn load() -> Result<Self> {
         Self::load_from(&config_file_path()?)
     }
 
-    /// [`AppConfig::load`] for an explicit path.
+    /// Loads the config from `path` instead of the default location.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`AppConfig::load`].
     pub fn load_from(path: &Path) -> Result<Self> {
         if !path.exists() {
             let cfg = AppConfig::default();
@@ -195,16 +225,25 @@ impl AppConfig {
         ))
     }
 
-    /// Persist the config to disk.
+    /// Writes the config file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be written. An existing file stays
+    /// unchanged then.
     pub fn save(&self) -> Result<()> {
         self.save_to(&config_file_path()?)
     }
 
-    /// [`AppConfig::save`] for an explicit path.
+    /// Writes the config to `path` instead of the default location.
     ///
-    /// Writes a temp file in the same directory and renames it over `path`,
-    /// so a failed write never truncates the existing config. On unix the
-    /// file is always owner-only (0600) because it can hold an API key.
+    /// The file is replaced in one step, so a failed write never leaves half a
+    /// file behind. On Unix, only the owner can read it, because it can contain
+    /// an API key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`AppConfig::save`].
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let parent = path
             .parent()
@@ -236,17 +275,19 @@ impl AppConfig {
         result.wrap_err("failed to save configuration")
     }
 
-    /// Return the path to the configuration file.
+    /// Returns the path of the config file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the path cannot be determined or is not valid UTF-8.
     pub fn path() -> Result<String> {
         path_to_utf8(&config_file_path()?)
     }
 
-    /// Resolve the effective portfolio file path.
+    /// Returns the portfolio file to open if the user does not name one.
     ///
-    /// - In workspace mode, returns `<workspace_dir>/positions.json` if the
-    ///   workspace exists.
-    /// - In simple mode, returns the remembered portfolio file.
-    /// - Falls back to the legacy config value if present.
+    /// In workspace mode, this is `positions.json` in the workspace directory
+    /// if that file exists. Otherwise it is [`AppConfig::portfolio_file`].
     pub fn effective_portfolio_file(&self) -> Option<String> {
         if self.last_mode == AppMode::Workspace {
             if let Some(dir) = &self.workspace_dir {
@@ -265,32 +306,36 @@ impl AppConfig {
         })
     }
 
-    /// Set the active workspace and clear any standalone file.
+    /// Switches to workspace mode and uses the directory `path`.
     pub fn set_workspace(&mut self, path: impl Into<String>) {
         self.workspace_dir = Some(path.into());
         self.portfolio_file = None;
         self.last_mode = AppMode::Workspace;
     }
 
-    /// Set a standalone portfolio file and clear any workspace.
+    /// Switches to simple mode and uses the portfolio file `path`.
     pub fn set_portfolio_file(&mut self, path: impl Into<String>) {
         self.portfolio_file = Some(path.into());
         self.workspace_dir = None;
         self.last_mode = AppMode::Simple;
     }
 
+    /// Sets the base currency.
     pub fn set_currency(&mut self, currency: impl Into<String>) {
         self.currency = currency.into();
     }
 
+    /// Sets the color theme.
     pub fn set_theme(&mut self, theme: ThemeMode) {
         self.theme = theme;
     }
 
+    /// Sets the mode without changing any path.
     pub fn set_last_mode(&mut self, mode: AppMode) {
         self.last_mode = mode;
     }
 
+    /// Sets the URL of the language model service. An empty string removes it.
     pub fn set_llm_provider_url(&mut self, url: impl Into<String>) {
         let url = url.into();
         self.llm_provider_url = if url.trim().is_empty() {
@@ -300,12 +345,12 @@ impl AppConfig {
         };
     }
 
-    /// Set the LLM API key.
+    /// Sets the API key for the language model service. An empty string removes
+    /// it.
     ///
-    /// An empty or whitespace-only string is the explicit clear: the stored
-    /// key becomes `None`. A missing or null `llmApiKey` on
-    /// [`crate::state::AppConfigDto`] is not a clear — see
-    /// [`crate::state::AppConfigDto::apply_to`].
+    /// This is the only way to remove a stored key. A missing key in an
+    /// [`AppConfigDto`](crate::state::AppConfigDto) leaves it unchanged. See
+    /// [`AppConfigDto::apply_to`](crate::state::AppConfigDto::apply_to).
     pub fn set_llm_api_key(&mut self, key: impl Into<String>) {
         let key = key.into();
         self.llm_api_key = if key.trim().is_empty() {
@@ -315,6 +360,7 @@ impl AppConfig {
         };
     }
 
+    /// Sets the name of the language model. An empty string removes it.
     pub fn set_llm_model(&mut self, model: impl Into<String>) {
         let model = model.into();
         self.llm_model = if model.trim().is_empty() {
@@ -324,7 +370,7 @@ impl AppConfig {
         };
     }
 
-    /// Clear all remembered paths and return to onboarding state.
+    /// Forgets the portfolio file and the workspace, as on the first start.
     pub fn clear_paths(&mut self) {
         self.portfolio_file = None;
         self.workspace_dir = None;

@@ -1,8 +1,8 @@
-//! Handlers for the CLI subcommands.
+//! The commands of the command line.
 //!
-//! Each `handle_*` function takes parsed [`clap::ArgMatches`] plus the loaded
-//! [`crate::AppConfig`] and returns an [`eyre::Result`], so failures propagate
-//! to `main` and produce a non-zero exit code.
+//! Each `handle_*` function runs one command. It gets the arguments from
+//! [`clap::ArgMatches`] and the user's [`AppConfig`]. An error ends the program
+//! with a non-zero exit code.
 
 pub mod agent;
 pub mod api;
@@ -27,18 +27,18 @@ use crate::services::portfolio_loader::{
 };
 use crate::{AppConfig, NetworkStatus, Portfolio};
 
-/// Load the positions text, failing with a
-/// [`PositionsParseError`](crate::services::portfolio_loader::PositionsParseError)
-/// when it does not parse, so no command shows an empty portfolio for a
-/// broken file. `cli::run` turns that error into exit code 2.
+/// Reads a portfolio file and checks that it is valid.
+///
+/// This way, no command shows a broken file as an empty portfolio.
 pub(crate) fn load_positions_checked(filename: &str) -> Result<String> {
     let text = load_portfolio_file(filename)?;
     check_positions(filename, &text)?;
     Ok(text)
 }
 
-/// For drafts that tolerate a missing or unreadable file (report, decision):
-/// only a file that reads but does not parse is an error.
+/// Checks a portfolio file, but accept one that is missing or cannot be read.
+///
+/// Reports and decision drafts also work without a portfolio.
 pub(crate) fn check_positions_file(filename: &str) -> Result<()> {
     if filename.is_empty() {
         return Ok(());
@@ -49,8 +49,7 @@ pub(crate) fn check_positions_file(filename: &str) -> Result<()> {
     }
 }
 
-/// Resolve the portfolio file: an explicit `FILE` argument wins, otherwise
-/// fall back to the configured portfolio file (workspace-aware).
+/// Returns the `FILE` argument, or the portfolio file from the config.
 pub(crate) fn resolve_portfolio_file(matches: &ArgMatches, cfg: &AppConfig) -> String {
     matches
         .get_one::<String>("FILE")
@@ -60,8 +59,7 @@ pub(crate) fn resolve_portfolio_file(matches: &ArgMatches, cfg: &AppConfig) -> S
         .unwrap_or_default()
 }
 
-/// A string argument with a `default_value` in the CLI definition, so clap
-/// always provides it.
+/// Returns a text argument that has a default value.
 pub(crate) fn defaulted_arg<'a>(matches: &'a ArgMatches, name: &str) -> &'a str {
     matches
         .get_one::<String>(name)
@@ -69,8 +67,7 @@ pub(crate) fn defaulted_arg<'a>(matches: &'a ArgMatches, name: &str) -> &'a str 
         .expect("argument has a default value")
 }
 
-/// Load the resolved portfolio file and value it with live quotes, logging
-/// quote errors.
+/// Loads the portfolio file and its latest prices. Problems are printed.
 pub(crate) async fn load_live_portfolio(
     matches: &ArgMatches,
     cfg: &AppConfig,
@@ -80,7 +77,7 @@ pub(crate) async fn load_live_portfolio(
     Ok(create_live_portfolio_with_logging(positions_str, true).await)
 }
 
-/// Load the `--policy` file, hinting at `policy init` when that fails.
+/// Loads the file from the `--policy` option.
 pub(crate) fn load_policy(matches: &ArgMatches) -> Result<Policy> {
     let policy_file = defaulted_arg(matches, "policy");
     Policy::from_file(policy_file).wrap_err_with(|| {

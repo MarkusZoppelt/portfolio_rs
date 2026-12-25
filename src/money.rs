@@ -1,9 +1,9 @@
-//! Decimal money math.
+//! Exact calculations with money.
 //!
-//! Stored data and DTO/HTTP shapes stay `f64`; values are converted to
-//! [`Decimal`] at the start of a calculation and back to `f64` only at that
-//! boundary, so sums and products of prices, quantities and FX rates do not
-//! accumulate binary floating-point error.
+//! Files, JSON and the public API use `f64`. Calculations use [`Decimal`],
+//! because sums and products of `f64` values collect small rounding errors.
+//! Convert with [`dec`] at the start of a calculation and with [`to_f64`] at
+//! the end.
 //!
 //! # Overflow
 //!
@@ -16,7 +16,9 @@
 use rust_decimal::prelude::{FromPrimitive, ToPrimitive};
 pub use rust_decimal::Decimal;
 
-/// `f64` -> [`Decimal`]. Non-finite or out-of-range input becomes zero.
+/// Converts an `f64` to a [`Decimal`].
+///
+/// Returns zero if `value` is `NaN`, infinite or out of range.
 pub fn dec(value: f64) -> Decimal {
     Decimal::from_f64(value).unwrap_or(Decimal::ZERO)
 }
@@ -48,7 +50,7 @@ pub fn is_storable(value: f64) -> bool {
     value.abs() <= MAX_STORABLE_VALUE
 }
 
-/// [`Decimal`] -> `f64`, for DTOs, display and other f64 boundaries.
+/// Converts a [`Decimal`] to an `f64`, for JSON and display.
 pub fn to_f64(value: Decimal) -> f64 {
     value.to_f64().unwrap_or(0.0)
 }
@@ -72,12 +74,25 @@ pub fn saturating_sum(values: impl IntoIterator<Item = Decimal>) -> Decimal {
         .fold(Decimal::ZERO, Decimal::saturating_add)
 }
 
-/// `a / b`, or `None` when `b` is zero or the result overflows.
+/// Divides `a` by `b`.
+///
+/// Returns `None` if `b` is zero or the result is out of range.
 pub fn div(a: Decimal, b: Decimal) -> Option<Decimal> {
     a.checked_div(b)
 }
 
-/// Percentage change `(current - base) / base * 100`; `None` unless `base > 0`.
+/// Returns the change from `base` to `current` in percent.
+///
+/// Returns `None` if `base` is not positive or the result is out of range.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::money::{dec, percent_change};
+///
+/// assert_eq!(percent_change(dec(110.0), dec(100.0)), Some(dec(10.0)));
+/// assert_eq!(percent_change(dec(110.0), dec(0.0)), None);
+/// ```
 pub fn percent_change(current: Decimal, base: Decimal) -> Option<Decimal> {
     if base <= Decimal::ZERO {
         return None;
@@ -85,7 +100,9 @@ pub fn percent_change(current: Decimal, base: Decimal) -> Option<Decimal> {
     div(current.saturating_sub(base), base).map(|r| r.saturating_mul(Decimal::ONE_HUNDRED))
 }
 
-/// `part / whole * 100`; `None` unless `whole > 0`.
+/// Returns the share of `part` in `whole` in percent.
+///
+/// Returns `None` if `whole` is not positive or the result is out of range.
 pub fn percent_of(part: Decimal, whole: Decimal) -> Option<Decimal> {
     if whole <= Decimal::ZERO {
         return None;

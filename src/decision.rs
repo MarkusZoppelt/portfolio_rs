@@ -1,9 +1,18 @@
+//! Drafts of decision records.
+
 use crate::document::today;
 use crate::policy::Policy;
 use crate::review::Review;
 use crate::services::portfolio_loader::{create_live_portfolio_with_logging, load_portfolio_file};
 
-/// Generate the Markdown body of a structured decision draft.
+/// Generates the Markdown text of a decision record.
+///
+/// The draft has empty sections for the decision, the rationale, the risks and
+/// the review date. If both the portfolio file `filename` and `policy_file` can
+/// be read, it starts with the findings of a [`Review`]. Otherwise that section
+/// is left out.
+///
+/// This fetches quotes to value the portfolio. It does not write any file.
 pub async fn generate_decision_draft(
     filename: &str,
     policy_file: &str,

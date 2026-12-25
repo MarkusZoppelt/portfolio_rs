@@ -1,11 +1,8 @@
-//! Live Yahoo Finance glue for [`YahooProvider`].
+//! The [`QuoteProvider`] implementation for Yahoo Finance.
 //!
-//! Excluded from the coverage gate: every method here is a single call into
-//! the network fetchers in [`crate::position`], which cannot run offline.
-//! There is no logic here; the historic lookups delegate to
-//! [`bars_close_on_or_after`] and [`bars_close_before`] in `quotes.rs`, and
-//! [`AnyProvider`](super::quotes::AnyProvider) dispatch is tested there with a
-//! stand-in backend.
+//! This file is excluded from the coverage gate (`*_io.rs`), because every
+//! function here needs the network. Each one only calls a function in
+//! [`crate::position`] or `quotes.rs`, where the logic is tested offline.
 
 use chrono::{DateTime, Utc};
 

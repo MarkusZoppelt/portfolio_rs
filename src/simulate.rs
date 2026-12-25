@@ -1,7 +1,6 @@
-//! Rebalancing simulation against an investment policy.
+//! Shows which trades would bring a portfolio back to its policy.
 //!
-//! Produces what-if scenarios (full rebalance, conservative partial
-//! rebalance) without executing any trades.
+//! Nothing is ever bought or sold.
 
 use serde::{Deserialize, Serialize};
 
@@ -9,53 +8,68 @@ use crate::money::{dec, to_f64, Decimal};
 use crate::policy::Policy;
 use crate::portfolio::{asset_class_percent, Portfolio};
 
-/// The result of simulating rebalancing scenarios for a portfolio.
+/// The result of [`simulate_rebalance`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RebalanceSimulation {
-    /// Total portfolio value in `currency`.
+    /// The total value of the portfolio.
     pub portfolio_value: f64,
-    /// Currency the amounts are denominated in.
+    /// The currency of all amounts.
     pub currency: String,
-    /// Name of the policy the simulation ran against.
+    /// The name of the policy.
     pub policy_name: String,
-    /// Simulated scenarios, from most to least aggressive.
+    /// The possible ways to rebalance, starting with the one that changes the
+    /// most.
     pub scenarios: Vec<RebalanceScenario>,
 }
 
-/// A single rebalancing scenario with its proposed trades.
+/// One way to rebalance the portfolio.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RebalanceScenario {
+    /// The name of the scenario.
     pub name: String,
+    /// An explanation of the scenario.
     pub description: String,
+    /// The trades it needs. Empty if none are necessary.
     pub trades: Vec<Trade>,
+    /// The shares after the trades. Empty for the partial scenario.
     pub new_allocation: Vec<AllocationItem>,
+    /// The change of the cash balance. Always 0 for now.
     pub cash_impact: f64,
 }
 
-/// A proposed (never executed) trade.
+/// A suggested change to one asset class.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Trade {
+    /// The asset class to change.
     pub asset_class: String,
-    /// `"Increase"` or `"Reduce"`.
+    /// Either `Increase` or `Reduce`.
     pub action: String,
+    /// The amount to buy or sell. Always positive.
     pub amount: f64,
+    /// The amount in percent of the total value.
     pub percent_of_portfolio: f64,
 }
 
-/// An asset class share of the portfolio after a scenario is applied.
+/// The share of one asset class after a scenario.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AllocationItem {
+    /// The name of the asset class.
     pub asset_class: String,
+    /// The share in percent.
     pub percent: f64,
 }
 
-/// Simulate rebalancing scenarios for `portfolio` against `policy`.
+/// Calculates the trades that would bring `portfolio` back to `policy`.
 ///
-/// This is purely analytical: no trades are executed.
+/// There are two scenarios. The first one moves every asset class to its
+/// target. The second one only changes classes outside their tolerance, and
+/// only by half the distance.
+///
+/// `currency` is the base currency of the portfolio.
 pub fn simulate_rebalance(
     portfolio: &Portfolio,
     policy: &Policy,
@@ -140,7 +154,7 @@ pub fn simulate_rebalance(
 }
 
 impl RebalanceSimulation {
-    /// Render the simulation as human-readable Markdown.
+    /// Returns the simulation as a Markdown document.
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
         out.push_str("# Rebalance Simulation\n\n");

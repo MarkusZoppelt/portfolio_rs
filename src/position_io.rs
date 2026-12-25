@@ -1,10 +1,9 @@
-//! Live Yahoo Finance requests behind [`crate::services::quotes::YahooProvider`].
+//! Requests to Yahoo Finance.
 //!
-//! Excluded from the coverage gate (`*_io.rs`): every function here performs a
-//! network request, which tests must not do. Each one only builds the client,
-//! makes the request and hands the raw result to a function in
-//! `position.rs` (caching, fallback and parsing), which is tested offline.
-//! The network tests for these calls are `#[ignore]`d below.
+//! This file is excluded from the coverage gate (`*_io.rs`), because every
+//! function here needs the network. Each one only sends a request and passes
+//! the result to a function in `position.rs`, which is tested offline. The
+//! tests below need the network too, so they do not run by default.
 
 use std::sync::{Arc, OnceLock};
 
@@ -14,7 +13,7 @@ use yahoo_finance_api as yahoo;
 
 use crate::services::quotes::{DailyBar, Quote, QuoteError};
 
-/// Return the Yahoo client that the whole process shares.
+/// Returns the Yahoo client that the whole process shares.
 ///
 /// Creating a client takes a few milliseconds because it loads the TLS
 /// certificates. Sharing one also keeps connections open between requests.
@@ -36,13 +35,13 @@ fn provider_error(e: yahoo::YahooError) -> QuoteError {
     QuoteError::Provider(e.to_string())
 }
 
-/// Latest quote, falling back to the last good response.
+/// Returns the latest quote, or the last good one if the request fails.
 pub(crate) async fn yahoo_latest(symbol: &str) -> Result<Quote, QuoteError> {
     let connector = yahoo_connector().map_err(provider_error)?;
     super::latest_from(symbol, connector.get_latest_quotes(symbol, "1d").await)
 }
 
-/// Previous close from the last 7 days, falling back to the last good one.
+/// Returns the previous close, or the last known one if the request fails.
 pub(crate) async fn yahoo_previous_close(symbol: &str) -> Result<f64, QuoteError> {
     let connector = yahoo_connector().map_err(provider_error)?;
     let end = OffsetDateTime::now_utc();
@@ -51,7 +50,7 @@ pub(crate) async fn yahoo_previous_close(symbol: &str) -> Result<f64, QuoteError
     super::previous_close_from(symbol, fetched, Utc::now())
 }
 
-/// Return the daily prices of `ticker` between `from` and `to`.
+/// Returns the daily prices of `ticker` between `from` and `to`.
 ///
 /// If the range ended more than a day ago, its prices are final, and a response
 /// that contains prices is reused for a day. In all other cases, every call
@@ -90,7 +89,8 @@ pub async fn get_historic_price(
     fetch_price_history(ticker, from, to).await
 }
 
-/// Daily bars in `[from, to]`, dated in the exchange's local time zone.
+/// Returns the daily bars between `from` and `to`, with dates in the time zone
+/// of the exchange.
 pub(crate) async fn yahoo_daily_bars(
     symbol: &str,
     from: DateTime<Utc>,
@@ -99,7 +99,8 @@ pub(crate) async fn yahoo_daily_bars(
     super::daily_bars_from(symbol, fetch_price_history(symbol, from, to).await)
 }
 
-/// Short name of a ticker, falling back to the last good one.
+/// Returns the short name of a ticker, or the last known one if the request
+/// fails.
 pub(crate) async fn yahoo_name(symbol: &str) -> Option<String> {
     let connector = yahoo_connector().ok()?;
     super::name_from(symbol, connector.search_ticker(symbol).await)

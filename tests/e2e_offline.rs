@@ -720,7 +720,7 @@ fn test_decision_draft_refuses_overwrite() {
 
 #[test]
 fn test_decision_draft_dry_run_previews_existing_file_without_erroring() {
-    // A dry-run must only ever preview, never error — even when a real
+    // A dry-run must only ever preview, never error, even when a real
     // decision record for the same title/day already exists. Regression
     // test: the dry-run guard used to run before the dry-run check.
     let (_tmp, dir, _policy) = workspace_with_policy();

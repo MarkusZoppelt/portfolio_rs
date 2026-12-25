@@ -1,3 +1,35 @@
+//! Investment policies: target allocations and limits for a portfolio.
+//!
+//! A policy is a TOML file. Use [`Policy::from_file`] to read one, or
+//! [`policy_from_strategy`] to start from a template.
+//!
+//! # Examples
+//!
+//! ```
+//! use portfolio_rs::Policy;
+//!
+//! let policy: Policy = r#"
+//!     version = "1.0"
+//!     name = "Simple"
+//!     base_currency = "EUR"
+//!     time_horizon_years = 10
+//!     risk_profile = "moderate"
+//!
+//!     [[allocations]]
+//!     asset_class = "Stocks"
+//!     target_percent = 80.0
+//!
+//!     [[allocations]]
+//!     asset_class = "Cash"
+//!     target_percent = 20.0
+//! "#
+//! .parse()?;
+//!
+//! let stocks = policy.allocation_target("stocks").unwrap();
+//! assert_eq!(stocks.target_percent, 80.0);
+//! # Ok::<(), eyre::Report>(())
+//! ```
+
 use crate::money::is_storable;
 use eyre::{bail, Result, WrapErr};
 use serde::{Deserialize, Serialize};
@@ -6,6 +38,7 @@ use std::{
     fs,
 };
 
+/// Returns the template for moderate risk over about 15 years.
 pub fn default_balanced_growth_policy() -> Policy {
     Policy {
         version: CURRENT_POLICY_VERSION.to_string(),
@@ -49,6 +82,7 @@ pub fn default_balanced_growth_policy() -> Policy {
     }
 }
 
+/// Returns the template for low risk over about 5 years.
 pub fn default_capital_preservation_policy() -> Policy {
     Policy {
         version: CURRENT_POLICY_VERSION.to_string(),
@@ -87,6 +121,7 @@ pub fn default_capital_preservation_policy() -> Policy {
     }
 }
 
+/// Returns the template for high risk over about 20 years.
 pub fn default_aggressive_growth_policy() -> Policy {
     Policy {
         version: CURRENT_POLICY_VERSION.to_string(),
@@ -130,6 +165,10 @@ pub fn default_aggressive_growth_policy() -> Policy {
     }
 }
 
+/// Returns the template with the given name.
+///
+/// The names are `balanced-growth`, `capital-preservation`, `aggressive-growth`
+/// and `custom`. Returns `None` for any other name.
 pub fn policy_from_strategy(strategy: &str) -> Option<Policy> {
     match strategy {
         "balanced-growth" => Some(default_balanced_growth_policy()),
@@ -152,26 +191,40 @@ pub fn policy_from_strategy(strategy: &str) -> Option<Policy> {
     }
 }
 
+/// The version of the policy format that this release writes.
 pub const CURRENT_POLICY_VERSION: &str = "1.0";
 
+/// An investment policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
+    /// The version of the policy format.
     pub version: String,
+    /// The name of the policy.
     pub name: String,
+    /// The currency of all amounts in the policy.
     pub base_currency: String,
+    /// How long the money is meant to stay invested, in years.
     pub time_horizon_years: u32,
+    /// How much risk is acceptable.
     pub risk_profile: RiskProfile,
+    /// Limits that apply in addition to the targets.
     #[serde(default)]
     pub constraints: Constraints,
+    /// The target share of each asset class.
     #[serde(default)]
     pub allocations: Vec<AllocationTarget>,
 }
 
+/// How much risk is acceptable. For information only, it does not change any
+/// check.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RiskProfile {
+    /// Low risk.
     Conservative,
+    /// Medium risk.
     Moderate,
+    /// High risk.
     Aggressive,
 }
 
@@ -185,38 +238,60 @@ impl Display for RiskProfile {
     }
 }
 
+/// Limits for a portfolio. A limit that is `None` is not checked.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Constraints {
+    /// The cash reserve in months of expenses. Cannot be checked yet, because
+    /// expenses are not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum_cash_months: Option<u32>,
+    /// The smallest cash reserve in the base currency.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub minimum_cash_amount: Option<f64>,
+    /// The largest share of a single position in percent. Cash does not count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub single_position_limit_percent: Option<f64>,
+    /// The largest share of a single asset class in percent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asset_class_limit_percent: Option<f64>,
 }
 
+/// The target share of one asset class.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllocationTarget {
+    /// The name of the asset class. Upper and lower case do not matter.
     pub asset_class: String,
+    /// The target share in percent.
     pub target_percent: f64,
+    /// How far the share may be from the target, in percentage points. The
+    /// default is 5.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance_percent: Option<f64>,
 }
 
 impl Policy {
+    /// Reads and checks a policy file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be read, is not valid TOML or fails
+    /// [`Policy::validate`].
     pub fn from_file(path: &str) -> Result<Self> {
         let content = fs::read_to_string(path)
             .wrap_err_with(|| format!("failed to read policy file: {path}"))?;
         content.parse::<Policy>()
     }
 
+    /// Converts the policy to TOML, as stored in a policy file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the policy cannot be converted.
     pub fn to_toml(&self) -> Result<String> {
         toml::to_string_pretty(self).wrap_err("failed to serialize policy to TOML")
     }
 
-    /// Check that the policy can be used to review a portfolio.
+    /// Checks that the policy can be used to review a portfolio.
     ///
     /// [`Policy::from_file`] and the [`FromStr`](std::str::FromStr)
     /// implementation call this for you. Call it yourself after you build or
@@ -278,6 +353,9 @@ impl Policy {
         Ok(())
     }
 
+    /// Returns the target for an asset class, ignoring case.
+    ///
+    /// Returns `None` if the policy has no target for it.
     pub fn allocation_target(&self, asset_class: &str) -> Option<&AllocationTarget> {
         self.allocations
             .iter()
@@ -285,7 +363,7 @@ impl Policy {
     }
 }
 
-/// Compare the names of two asset classes, ignoring case in any language.
+/// Compares the names of two asset classes, ignoring case in any language.
 pub(crate) fn is_same_asset_class(a: &str, b: &str) -> bool {
     a.to_lowercase() == b.to_lowercase()
 }

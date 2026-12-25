@@ -1,8 +1,15 @@
+//! Weekly portfolio reports.
+
 use crate::policy::Policy;
 use crate::review::Review;
 use crate::services::portfolio_loader::{create_live_portfolio_with_logging, load_portfolio_file};
 
-/// Generate the Markdown body of a weekly portfolio report.
+/// Generates the Markdown text of a weekly report.
+///
+/// The report contains a summary of the portfolio file `filename` and its
+/// review against `policy_file`. A part is left out if its file cannot be read.
+///
+/// This fetches quotes to value the portfolio. It does not write any file.
 pub async fn generate_markdown_report(
     filename: &str,
     policy_file: &str,

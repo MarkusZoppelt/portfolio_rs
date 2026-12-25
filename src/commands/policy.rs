@@ -1,3 +1,5 @@
+//! The `policy` command.
+
 use std::fs;
 use std::path::Path;
 
@@ -8,6 +10,11 @@ use crate::commands::defaulted_arg;
 use crate::policy::{policy_from_strategy, Policy};
 use crate::services::atomic_write::write_new_private;
 
+/// Runs `policy init` or `policy validate`.
+///
+/// # Errors
+///
+/// Returns an error if the policy is not valid or cannot be written.
 pub fn handle_policy(sub_matches: &ArgMatches) -> Result<()> {
     match sub_matches.subcommand() {
         Some(("init", policy_matches)) => {
@@ -44,6 +51,14 @@ pub fn handle_policy(sub_matches: &ArgMatches) -> Result<()> {
     }
 }
 
+/// Creates a policy file from the template `strategy` in the workspace `dir`.
+///
+/// If `dry_run` is `true`, the policy is only printed.
+///
+/// # Errors
+///
+/// Returns an error if the template does not exist, there already is a policy
+/// file or it cannot be written.
 pub fn policy_init(strategy: &str, dir: &str, dry_run: bool) -> Result<()> {
     let policy =
         policy_from_strategy(strategy).ok_or_else(|| eyre!("unknown strategy: {strategy}"))?;
@@ -106,7 +121,7 @@ mod tests {
         handle_policy(&cli(&["init", "--dry-run", dir])).unwrap();
         assert!(!tmp.path().join("portfolio").exists());
         handle_policy(&cli(&["init", "--strategy", "custom", dir])).unwrap();
-        // Custom has no tolerance band; the default strategy has them.
+        // Custom has no tolerance band. The default strategy has them.
         handle_policy(&cli(&["validate", file])).unwrap();
         std::fs::remove_file(file).unwrap();
         handle_policy(&cli(&["init", dir])).unwrap();

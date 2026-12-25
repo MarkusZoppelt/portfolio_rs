@@ -287,7 +287,7 @@ async fn test_gpg_backed_portfolio_is_never_rewritten() {
 async fn test_draft_decision_refuses_overwrite() {
     // Two calls with the same title on the same day: second must fail,
     // no file must be silently overwritten. In-memory only (no backing
-    // file path) — this is the GUI's exact code path via AppState.
+    // file path). This is the GUI's exact code path via AppState.
     let tmp = tempfile::TempDir::new().unwrap();
     let workspace = tmp.path().join("ws");
     std::fs::create_dir_all(workspace.join("portfolio/decisions")).unwrap();
@@ -539,7 +539,7 @@ async fn test_positions_by_stable_id() {
     assert_eq!(r.status(), StatusCode::BAD_REQUEST);
 }
 
-/// Finance retest A1: /api/context reads the data file's quote cache
+/// /api/context reads the data file's quote cache
 /// (offline provider, no network) and never writes it.
 #[tokio::test]
 async fn test_context_reads_quote_cache_read_only() {
@@ -576,10 +576,10 @@ async fn test_context_reads_quote_cache_read_only() {
     assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
     assert_eq!(json["summary"]["totalValue"], 2000.0, "{json}");
-    // A cached price older than the stale threshold is stale (Answer 3).
+    // A cached price older than the stale threshold is stale.
     assert_eq!(json["summary"]["dataStatus"], "stale", "{json}");
     assert_eq!(json["positions"][1]["price"], 500.0);
-    // A recorded purchase Price needs no historic lookup (retest B7).
+    // A recorded purchase Price needs no historic lookup.
     assert_eq!(json["positions"][1]["averageCost"], 400.0, "{json}");
     assert!(!json["dataQualityFlags"]
         .to_string()

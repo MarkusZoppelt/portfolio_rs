@@ -59,7 +59,7 @@ config) and you land in the TUI. It has two tabs:
 - **Overview & Allocation**: total portfolio value, an allocation bar chart
   and the percentage per asset class.
 - **Balances**: every position with amount and current value. Select one with
-  `j`/`k` and press `e` to edit its amount; the change is saved to your file.
+  `j`/`k` and press `e` to add or edit its purchases. Changes are saved to your file.
 
 Switch tabs with `h`/`l`, `Tab` or `1`/`2`, quit with `q`. Start on a tab with
 `--tab balances`, and hide parts of the screen with `--disable` (see

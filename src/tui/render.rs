@@ -1,4 +1,4 @@
-//! Drawing an [`App`] into a ratatui frame.
+//! Draws the terminal UI.
 
 use chrono::Utc;
 use ratatui::{
@@ -21,7 +21,7 @@ use crate::money::{percent_of, to_f64, Decimal};
 use crate::portfolio::Portfolio;
 use crate::position::PortfolioPosition;
 
-/// Green for gains (and zero), red for losses.
+/// Returns green for zero and gains, and red for losses.
 fn sign_color(value: f64) -> Color {
     if value >= 0.0 {
         Color::Green
@@ -174,8 +174,10 @@ fn render_historic_graph(f: &mut Frame, area: Rect, portfolio: &Portfolio, app: 
     f.render_widget(chart, area);
 }
 
-/// Chart y-range for values in `min_value..=max_value`: never below zero,
-/// padded by 10% of the span, or by 5% of the magnitude for a flat series.
+/// Returns the range of the vertical axis for values from `min_value` to
+/// `max_value`.
+///
+/// It has some space at both ends and never goes below zero.
 fn y_bounds(min_value: f64, max_value: f64) -> (f64, f64) {
     let y_min = min_value.max(0.0);
     let span = (max_value - y_min).abs();
@@ -321,7 +323,7 @@ fn render_purchase_list(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(help_text, help_area);
 }
 
-/// The add (`verb` "Add") or edit (`verb` "Edit") purchase form.
+/// Draws the purchase form. `verb` is `Add` or `Edit`.
 fn render_purchase_form(f: &mut Frame, area: Rect, app: &App, verb: &str, title_color: Color) {
     let Some(position) = app.selected_portfolio_position() else {
         return;
@@ -467,7 +469,7 @@ fn render_overview(f: &mut Frame, area: Rect, app: &App) {
     }
 }
 
-/// Total value in big text, with the day's PnL and %Day on the right.
+/// Draws the total value in large text, with the change of the day on the right.
 fn render_total_value(f: &mut Frame, area: Rect, portfolio: &Portfolio, app: &App) {
     // Daily PnL and %Day over all positions (cash has no daily variation).
     let breakdown = portfolio.value_breakdown();
@@ -576,7 +578,7 @@ fn render_total_value(f: &mut Frame, area: Rect, portfolio: &Portfolio, app: &Ap
     f.render_widget(right_paragraph, hchunks[1]);
 }
 
-/// A balances table column: its header, width and the cell of one position.
+/// A column in the table of positions.
 struct Column {
     component: Component,
     header: &'static str,
@@ -636,7 +638,8 @@ const BALANCE_COLUMNS: [Column; 10] = [
     },
 ];
 
-/// The `component` cell of `position`, colored by its value trend.
+/// Returns the table cell for one position. Its color shows how the value
+/// changed.
 fn position_cell(app: &App, position: &PortfolioPosition, component: Component) -> Cell<'static> {
     let trend_style = Style::default().fg(app.trend_color(position.display_name(), Color::White));
     let plain = |text: String| Cell::from(text).style(trend_style);
@@ -668,7 +671,7 @@ fn position_cell(app: &App, position: &PortfolioPosition, component: Component) 
     }
 }
 
-/// The `component` cell of the TOTAL row.
+/// Returns the table cell in the row with the totals.
 fn total_cell(app: &App, portfolio: &Portfolio, component: Component) -> Cell<'static> {
     let bold = |text: String, color: Color| {
         Cell::from(text).style(Style::default().fg(color).add_modifier(Modifier::BOLD))
@@ -779,7 +782,7 @@ fn render_loading(f: &mut Frame, area: Rect) {
     f.render_widget(loading_text, area);
 }
 
-/// The preview line under the amount editor's input and its style.
+/// Returns the preview for the amount editor and its style.
 fn amount_preview(app: &App, position: &PortfolioPosition) -> (String, Style) {
     let message = |text: &str, color: Color| (text.to_string(), Style::default().fg(color));
     if app.edit_input.is_empty() {

@@ -1,3 +1,5 @@
+//! The `validate` command.
+
 use clap::ArgMatches;
 use eyre::{bail, Result};
 
@@ -5,7 +7,13 @@ use crate::commands::resolve_portfolio_file;
 use crate::validate::{validate_portfolio_file, ValidationIssue, ValidationSeverity};
 use crate::AppConfig;
 
-/// Exit codes: 0 = valid, 1 = usage error, 2 = validation failed.
+/// Checks a portfolio file and prints the problems.
+///
+/// If the file is not valid, this ends the process with code 2.
+///
+/// # Errors
+///
+/// Returns an error if there is no file to check.
 pub async fn handle_validate(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     let filename = resolve_portfolio_file(sub_matches, cfg);
     if filename.is_empty() {
@@ -50,8 +58,7 @@ pub async fn handle_validate(sub_matches: &ArgMatches, cfg: &AppConfig) -> Resul
     Ok(())
 }
 
-/// `<icon> <position>: <message>`, or `<icon> <message>` for an issue that
-/// is not about one position.
+/// Returns one line of text for a problem.
 fn issue_line(icon: &str, issue: &ValidationIssue) -> String {
     match &issue.position {
         Some(position) => format!("{icon} {position}: {}", issue.message),

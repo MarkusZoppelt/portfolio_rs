@@ -1,3 +1,5 @@
+//! The command line of `portfolio_rs`.
+
 use crate::{
     commands::{
         agent::handle_agent,
@@ -23,15 +25,12 @@ use crate::{
 use clap::{arg, Arg, ArgAction, ArgMatches, Command};
 use eyre::Result;
 
-/// `[FILE]` positional arg for the portfolio JSON file, reused by nearly
-/// every subcommand (falls back to the config file when omitted).
+/// Creates the optional `FILE` argument for the portfolio file.
 fn file_arg() -> Arg {
     Arg::new("FILE").help("Portfolio data file (uses config file if not specified)")
 }
 
-/// `--policy <FILE>` option pointing at a `policy.toml`, defaulting to the
-/// standard workspace location. Callers override `.help(...)` for
-/// command-specific wording.
+/// Creates the `--policy` option with the default path in a workspace.
 fn policy_arg() -> Arg {
     Arg::new("policy")
         .long("policy")
@@ -40,8 +39,7 @@ fn policy_arg() -> Arg {
         .help("Path to policy.toml")
 }
 
-/// `--format <FORMAT>` option restricted to `markdown`/`json`, defaulting to
-/// `markdown`. Callers override `.help(...)` for command-specific wording.
+/// Creates the `--format` option, which accepts `markdown` and `json`.
 fn format_arg() -> Arg {
     Arg::new("format")
         .long("format")
@@ -51,8 +49,7 @@ fn format_arg() -> Arg {
         .help("Output format")
 }
 
-/// `--dry-run` flag shared by every command that mutates the filesystem, so
-/// previews are spelled and behave identically everywhere.
+/// Creates the `--dry-run` flag for commands that write files.
 fn dry_run_arg() -> Arg {
     Arg::new("dry-run")
         .long("dry-run")
@@ -60,12 +57,12 @@ fn dry_run_arg() -> Arg {
         .action(ArgAction::SetTrue)
 }
 
-/// `[DIR]` positional arg for a workspace-rooted directory, with `default`.
+/// Creates the `DIR` argument for a workspace directory.
 fn dir_arg(default: &'static str) -> Arg {
     Arg::new("DIR").default_value(default)
 }
 
-/// `--dir <DIR>` option for a workspace directory, with `default`.
+/// Creates the `--dir` option for a workspace directory.
 fn dir_option_arg(default: &'static str) -> Arg {
     Arg::new("dir")
         .long("dir")
@@ -73,6 +70,7 @@ fn dir_option_arg(default: &'static str) -> Arg {
         .default_value(default)
 }
 
+/// Defines all commands and their arguments.
 pub fn build_cli() -> Command {
     Command::new("portfolio_rs")
         .about("Local-first portfolio management for humans and agents — policy-aware reviews, simulations, and durable financial memory")
@@ -588,10 +586,14 @@ pub fn build_cli() -> Command {
 #[allow(deprecated)]
 pub use crate::deprecated::get_arg_value;
 
+/// Returns the value of the text argument `arg_name`, if the user gave one.
 pub fn arg_value(matches: Option<&ArgMatches>, arg_name: &str) -> Option<String> {
     matches.and_then(|m| m.get_one::<String>(arg_name).cloned())
 }
 
+/// Parses the value of `--tab`.
+///
+/// Returns [`Tab::Overview`] if there is no value or it is not a known tab.
 pub fn parse_tab(tab_str: Option<String>) -> Option<Tab> {
     match tab_str {
         Some(s) => Tab::parse(&s).or(Some(Tab::Overview)),
@@ -599,7 +601,14 @@ pub fn parse_tab(tab_str: Option<String>) -> Option<Tab> {
     }
 }
 
-/// Entry point for the CLI — parses arguments and dispatches to subcommands.
+/// Runs the command that the user entered.
+///
+/// This reads the arguments of the process. It ends the process itself if the
+/// terminal UI cannot start or the portfolio file does not parse.
+///
+/// # Errors
+///
+/// Returns the error of the command.
 pub async fn run() -> Result<()> {
     let cfg = load_config()?;
 
@@ -672,8 +681,8 @@ pub async fn run() -> Result<()> {
     result
 }
 
-/// The default TUI could not start: show the error followed by usage help
-/// and exit 1 (2 for a positions file that does not parse).
+/// Prints the reason why the terminal UI could not start, shows the help and ends
+/// the process.
 fn exit_tui_failure(e: &eyre::Report) -> ! {
     exit_on_parse_error(e);
     eprintln!("{e:#}\n");
@@ -682,7 +691,7 @@ fn exit_tui_failure(e: &eyre::Report) -> ! {
     std::process::exit(1)
 }
 
-/// A positions file that does not parse exits with code 2, like `validate`.
+/// Ends the process with code 2 if the portfolio file does not parse.
 fn exit_on_parse_error(e: &eyre::Report) {
     if let Some(parse) = e.downcast_ref::<PositionsParseError>() {
         eprintln!("{parse}");
@@ -690,7 +699,7 @@ fn exit_on_parse_error(e: &eyre::Report) {
     }
 }
 
-/// `CLASS=FACTOR` (or `CLASS=never`) for `--gain-factor`.
+/// Parses a `--gain-factor` value, such as `gold=3` or `crypto=never`.
 fn parse_gain_factor(s: &str) -> Result<(String, Option<f64>), String> {
     let (class, f) = s
         .split_once('=')

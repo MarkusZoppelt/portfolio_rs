@@ -1,7 +1,7 @@
-//! Error types for portfolio_rs
+//! Error types that callers may want to tell apart.
 //!
-//! This module defines domain-specific error types that provide clear,
-//! actionable error messages to users.
+//! Most functions in this crate return an [`eyre::Result`]. The types in this
+//! module mark the errors that a user can fix by changing their input.
 
 use thiserror::Error;
 
@@ -20,29 +20,36 @@ use thiserror::Error;
 #[error("invalid position: {0}")]
 pub struct InvalidPositionError(pub(crate) String);
 
-/// Validation errors for user input in the TUI.
+/// A problem with the purchase form of the terminal UI.
 ///
-/// These errors are shown directly to users and should be clear and actionable.
+/// The message is shown to the user as it is.
 #[derive(Debug, Error)]
 pub enum ValidationError {
+    /// The date field is empty.
     #[error("Date is required")]
     DateRequired,
 
+    /// The date is not a real date in the form `YYYY-MM-DD`.
     #[error("Invalid date: {0} (expected YYYY-MM-DD)")]
     InvalidDate(String),
 
+    /// The quantity field is empty.
     #[error("Quantity is required")]
     QuantityRequired,
 
+    /// The quantity is not a number, or it is too large to be saved.
     #[error("Invalid quantity format: {0}")]
     InvalidQuantity(String),
 
+    /// The quantity is zero or negative.
     #[error("Quantity must be positive, got {0}")]
     NonPositiveQuantity(f64),
 
+    /// The price is not a number, or it is too large to be saved.
     #[error("Invalid price format: {0}")]
     InvalidPrice(String),
 
+    /// The price is negative.
     #[error("Price cannot be negative, got {0}")]
     NegativePrice(f64),
 }

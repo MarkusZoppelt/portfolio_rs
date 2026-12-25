@@ -1,3 +1,9 @@
+//! A list of positions and the figures for all of them together.
+//!
+//! Values are in the base currency. Positions without a usable price are left
+//! out of every total. [`Portfolio::positions_without_price`] returns them, so
+//! that a program can tell the user what is missing.
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -15,10 +21,15 @@ use crate::policy::is_same_asset_class;
 use crate::position::{PortfolioPosition, PriceStatus};
 use crate::services::quotes::{AnyProvider, QuoteError, QuoteProvider};
 
+/// A list of positions, normally with live prices.
+///
+/// Use [`create_live_portfolio`](crate::create_live_portfolio) to create one
+/// from a portfolio file.
 #[derive(Debug, Clone)]
 pub struct Portfolio {
+    /// The positions, in the order of the file unless they were sorted.
     pub positions: Vec<PortfolioPosition>,
-    /// Quotes came from a fixture provider (`networkStatus: "fixture"`).
+    /// Whether the prices come from a fixture instead of a real quote source.
     pub quotes_fixture: bool,
 }
 
@@ -29,6 +40,7 @@ impl Default for Portfolio {
 }
 
 impl Portfolio {
+    /// Creates an empty portfolio.
     pub fn new() -> Portfolio {
         Portfolio {
             positions: Vec::new(),
@@ -36,10 +48,12 @@ impl Portfolio {
         }
     }
 
+    /// Adds a position at the end.
     pub fn add_position(&mut self, position: PortfolioPosition) {
         self.positions.push(position);
     }
 
+    /// Sorts the positions by value, largest first.
     pub fn sort_positions_by_value_desc(&mut self) {
         self.positions.sort_by(|a, b| {
             b.balance()
@@ -48,24 +62,25 @@ impl Portfolio {
         });
     }
 
+    /// Returns the total value in the base currency.
     pub fn total_value(&self) -> f64 {
         to_f64(self.total_value_dec())
     }
 
-    /// [`Self::total_value`] as a [`Decimal`].
+    /// Returns [`Portfolio::total_value`] as a [`Decimal`].
     pub fn total_value_dec(&self) -> Decimal {
         saturating_sum(self.positions.iter().map(PortfolioPosition::balance_dec))
     }
 
-    /// Positions that count towards market (period) returns: ticker holdings
-    /// with a current market price. Cash and ticker-less holdings are excluded.
+    /// Returns the positions that have a ticker and a current price.
     fn market_priced_securities(&self) -> impl Iterator<Item = &PortfolioPosition> {
         self.positions
             .iter()
             .filter(|position| position.ticker().is_some() && position.has_market_price())
     }
 
-    /// Current base-currency value of [`Self::market_priced_securities`].
+    /// Returns the total value of all positions that have a ticker and a current
+    /// price.
     pub fn current_securities_value(&self) -> f64 {
         to_f64(saturating_sum(
             self.market_priced_securities()
@@ -73,21 +88,17 @@ impl Portfolio {
         ))
     }
 
-    /// `(invested, unrealized PnL)` from [`PortfolioPosition::total_invested`]
-    /// and [`PortfolioPosition::pnl`], summed only over non-cash positions that
-    /// have a market price and a cost basis.
+    /// Returns the invested amount and the unrealized profit or loss.
     ///
-    /// Cash is neither a gain nor a loss. Unpriced holdings are excluded so a
-    /// missing quote is not treated as a full loss against cost basis.
+    /// Both cover the same positions. Cash and positions without a price or
+    /// without a complete cost basis are left out. See
+    /// [`Portfolio::positions_without_cost_basis`].
     pub fn cost_basis_totals(&self) -> (f64, f64) {
         let (invested, pnl) = self.cost_basis_totals_dec();
         (to_f64(invested), to_f64(pnl))
     }
 
-    /// [`Self::cost_basis_totals`] as [`Decimal`]s.
-    ///
-    /// Only securities with both a market price and a complete cost basis
-    /// count, on both sides; see [`Self::positions_without_cost_basis`].
+    /// Returns [`Portfolio::cost_basis_totals`] as [`Decimal`] values.
     pub fn cost_basis_totals_dec(&self) -> (Decimal, Decimal) {
         let mut invested = Decimal::ZERO;
         let mut pnl = Decimal::ZERO;
@@ -103,8 +114,10 @@ impl Portfolio {
         (invested, pnl)
     }
 
-    /// Priced securities left out of invested/PnL totals because their cost
-    /// basis is unknown (no purchases, or a buy without a price).
+    /// Returns the positions that have a value but no known purchase cost.
+    ///
+    /// They have no purchases, or a purchase without a price. Cash is not
+    /// included.
     pub fn positions_without_cost_basis(&self) -> Vec<&PortfolioPosition> {
         self.positions
             .iter()
@@ -113,7 +126,8 @@ impl Portfolio {
             .collect()
     }
 
-    /// Total, cash, securities and previous-close value, in one pass.
+    /// Returns the total value, the parts for cash and securities, and the total
+    /// at the previous close.
     pub fn value_breakdown(&self) -> ValueBreakdown {
         let mut breakdown = ValueBreakdown::default();
         for position in &self.positions {
@@ -130,13 +144,16 @@ impl Portfolio {
         breakdown
     }
 
-    /// Unrealized PnL over invested in percent (cash excluded), 0 without cost basis.
+    /// Returns the unrealized profit or loss in percent of the invested amount.
+    ///
+    /// Returns 0 if no purchase cost is known.
     pub fn hist_percent(&self) -> f64 {
         let (invested, pnl) = self.cost_basis_totals_dec();
         percent_of(pnl, invested).map_or(0.0, to_f64)
     }
 
-    /// `(name, %day, day pnl)` of every position with a known daily change.
+    /// Returns the change since the previous close for each position where it is
+    /// known.
     pub fn day_movers(&self) -> Vec<Mover<String>> {
         self.positions
             .iter()
@@ -148,13 +165,24 @@ impl Portfolio {
             .collect()
     }
 
-    /// Value of the currently held, priced ticker positions at `date`, at
-    /// current quantities and the current FX rate.
+    /// Returns what the current market positions were worth on `date`.
+    ///
+    /// This uses the current quantities and exchange rates. Positions without a
+    /// price on that date are left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if requests failed and no price could be loaded at all.
     pub async fn historic_securities_value(&self, date: DateTime<Utc>) -> Result<f64> {
         Ok(self.historic_and_current_securities_value(date).await?.0)
     }
 
-    /// [`Self::historic_securities_value`] with an explicit [`QuoteProvider`].
+    /// Returns [`Portfolio::historic_securities_value`] with prices from
+    /// `provider`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Portfolio::historic_securities_value`].
     pub async fn historic_securities_value_with<P: QuoteProvider>(
         &self,
         provider: &P,
@@ -166,9 +194,15 @@ impl Portfolio {
             .0)
     }
 
-    /// `(historic, current)` value of the same set of positions: only
-    /// positions that have both a current market price and a historic close
-    /// at `date` are included on either side, so the two are like for like.
+    /// Returns what the current market positions were worth on `date` and what
+    /// they are worth now.
+    ///
+    /// Both values contain the same positions, so they can be compared. A
+    /// position without a price on `date` is missing from both.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Portfolio::historic_securities_value`].
     pub async fn historic_and_current_securities_value(
         &self,
         date: DateTime<Utc>,
@@ -177,7 +211,12 @@ impl Portfolio {
             .await
     }
 
-    /// [`Self::historic_and_current_securities_value`] with an explicit [`QuoteProvider`].
+    /// Returns [`Portfolio::historic_and_current_securities_value`] with prices
+    /// from `provider`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Portfolio::historic_securities_value`].
     pub async fn historic_and_current_securities_value_with<P: QuoteProvider>(
         &self,
         provider: &P,
@@ -192,6 +231,7 @@ impl Portfolio {
         historic_and_current_from(positions, results)
     }
 
+    /// Returns the positions whose value is not known.
     pub fn positions_without_price(&self) -> Vec<&PortfolioPosition> {
         self.positions
             .iter()
@@ -234,12 +274,13 @@ impl Portfolio {
             .collect()
     }
 
-    // Print the portfolio as a table
+    /// Prints the table of positions. `include_sum` adds a summary and a total
+    /// row.
     pub fn print(&self, include_sum: bool) {
         print!("{}", self.render(include_sum));
     }
 
-    /// The holdings table (and summary when `include_sum`) as printed by [`Self::print`].
+    /// Returns the text that [`Portfolio::print`] prints.
     pub fn render(&self, include_sum: bool) -> String {
         let mut out = String::new();
         let mut table = styled_table(
@@ -269,7 +310,7 @@ impl Portfolio {
             } else if position.price_status() == PriceStatus::FxUnavailable && price > 0.0 {
                 format!("{price:.2} {}", price_ccy.unwrap_or_default())
             } else if position.ticker().is_none() {
-                // A manual holding is valued by hand; it has no price.
+                // A manual holding is valued by hand. It has no price.
                 "-".to_string()
             } else if !position.has_market_price() {
                 "n/a".to_string()
@@ -354,8 +395,8 @@ impl Portfolio {
         out
     }
 
-    /// The broker-style summary shared by [`Self::render`] and
-    /// [`Self::render_performance_with`].
+    /// Creates the summary table for [`Portfolio::render`] and
+    /// [`Portfolio::render_performance_with`].
     fn overview_table(&self, breakdown: &ValueBreakdown) -> Table {
         // Inception invested and PnL. Cash is neither a gain nor a loss:
         // do not subtract invested from total value (which includes cash).
@@ -385,15 +426,15 @@ impl Portfolio {
             signed_money(unrealized_pnl),
             signed_pct(self.hist_percent()),
             signed_money(breakdown.day_pnl()),
-            // 1D: whole priced portfolio (incl. cash) vs. its previous-close value;
-            // both sides contain the same positions, cash at an unchanged value.
+            // 1D: whole priced portfolio (incl. cash) vs. its previous-close value.
+            // Both sides contain the same positions, cash at an unchanged value.
             signed_pct(breakdown.day_percent()),
         ]);
         overview
     }
 
-    // Print the allocation in descending order %-wise
-    /// Returns [`Self::allocation`] as a list, largest share first.
+    /// Returns [`Portfolio::allocation`] as a list, largest share first.
+    ///
     /// Classes with equal shares are sorted by name.
     pub fn sorted_allocation(&self) -> Vec<(String, f64)> {
         let mut allocation: Vec<_> = self.allocation().into_iter().collect();
@@ -401,11 +442,12 @@ impl Portfolio {
         allocation
     }
 
+    /// Prints the share of each asset class.
     pub fn print_allocation(&self) {
         print!("{}", self.render_allocation());
     }
 
-    /// The allocation list as printed by [`Self::print_allocation`].
+    /// Returns the text that [`Portfolio::print_allocation`] prints.
     pub fn render_allocation(&self) -> String {
         let mut out = String::new();
 
@@ -416,6 +458,8 @@ impl Portfolio {
         out
     }
 
+    /// Prints a pie chart of all positions. Prints nothing if the total is not
+    /// positive.
     pub fn draw_pie_chart(&self) {
         let colors = [
             Color::Red,
@@ -450,6 +494,11 @@ impl Portfolio {
             .draw(&data);
     }
 
+    /// Prints the returns for several periods and the largest price changes of
+    /// the day.
+    ///
+    /// This reads the last stored total from the `database` directory in the
+    /// current directory. Problems are printed as a warning.
     pub async fn print_performance(&self) {
         let db = match crate::services::persistence::open_db() {
             Ok(db) => db,
@@ -470,8 +519,10 @@ impl Portfolio {
         );
     }
 
-    /// The performance tables printed by [`Self::print_performance`], with an
-    /// explicit quote provider, last stored balance (`0.0` = none) and clock.
+    /// Returns the text that [`Portfolio::print_performance`] prints.
+    ///
+    /// `last_db` is the last stored total, or 0 if there is none. `now` is the
+    /// end of all periods.
     pub async fn render_performance_with<P: QuoteProvider>(
         &self,
         provider: &P,
@@ -507,7 +558,7 @@ impl Portfolio {
             );
         }
 
-        // "Since": total (incl. cash) vs. the last stored total balance; both
+        // "Since": total (incl. cash) vs. the last stored total balance. Both
         // are totals, but deposits and withdrawals in between are not accounted for.
         let since_last_check_percent = if last_db.is_finite() {
             percent_change(breakdown.total, dec(last_db)).map_or(0.0, to_f64)
@@ -539,9 +590,10 @@ impl Portfolio {
     }
 }
 
-/// Look up the share of `asset_class` in the result of
-/// [`Portfolio::allocation`], ignoring case. A class that is not in the
-/// portfolio has a share of 0.
+/// Returns the share of `asset_class` in an allocation, ignoring case.
+///
+/// `allocation` is the result of [`Portfolio::allocation`]. A class that is not
+/// in it has a share of 0.
 pub(crate) fn asset_class_percent(allocation: &HashMap<String, f64>, asset_class: &str) -> f64 {
     allocation
         .iter()
@@ -549,12 +601,13 @@ pub(crate) fn asset_class_percent(allocation: &HashMap<String, f64>, asset_class
         .map_or(0.0, |(_, percent)| *percent)
 }
 
-/// `(historic, current)` from each priced position's historic close lookup
-/// (`results` in the order of `positions`).
+/// Calculates the past and the current value from the results of the price
+/// requests.
 ///
-/// An unavailable close, or a "Bad Request" (typically: not listed yet at the
-/// start date), leaves the position out of both sums. Other lookup errors
-/// fail the whole value only when no position has a historic close.
+/// `results` has the same order as `positions`. A position without a past price
+/// is left out of both values. This includes "Bad Request" errors, which Yahoo
+/// returns for dates before a company was listed. Other errors only matter if
+/// no position has a past price.
 fn historic_and_current_from(
     positions: Vec<&PortfolioPosition>,
     results: Vec<Result<f64, QuoteError>>,
@@ -593,7 +646,7 @@ fn historic_and_current_from(
 const TABLE_WIDTH: u16 = 120;
 const MOVERS_TABLE_WIDTH: u16 = 64;
 
-/// A table in the CLI style with a bold `header`.
+/// Creates a table with a bold header.
 fn styled_table(width: u16, header: &[&str]) -> Table {
     let mut table = Table::new();
     table
@@ -609,12 +662,12 @@ fn styled_table(width: u16, header: &[&str]) -> Table {
     table
 }
 
-/// A right-aligned cell.
+/// Creates a cell with text aligned to the right.
 fn right(text: impl ToString) -> Cell {
     Cell::new(text).set_alignment(CellAlignment::Right)
 }
 
-/// A right-aligned `text`, green for a non-negative `value`, red otherwise.
+/// Creates a cell that is green if `value` is at least 0 and red otherwise.
 fn signed(value: f64, text: String) -> Cell {
     let color = if value >= 0.0 {
         TColor::Green
@@ -652,7 +705,7 @@ fn asset_class_color(asset_class: &str) -> TColor {
     }
 }
 
-/// `title`, `%Day` and `Day PnL` of the top movers.
+/// Creates a table of the largest price changes.
 fn movers_table(title: &str, movers: &[Mover<String>]) -> Table {
     let mut table = styled_table(MOVERS_TABLE_WIDTH, &[title, "%Day", "Day PnL"]);
     for (name, pct, pnl) in movers {
@@ -661,10 +714,10 @@ fn movers_table(title: &str, movers: &[Mover<String>]) -> Table {
     table
 }
 
-/// Sum `(historic, current)` base-currency values over positions paired with
-/// their historic close (quote currency). Positions without a positive close
-/// are left out of BOTH sums. Historic closes use current quantity and the
-/// current FX rate.
+/// Adds up the past and the current values of positions.
+///
+/// Each position is paired with its past price in the currency of the quote. A
+/// position without a positive past price is left out of both sums.
 fn like_for_like_values<'a>(
     pairs: impl IntoIterator<Item = (&'a PortfolioPosition, Option<f64>)>,
 ) -> (f64, f64) {
@@ -680,34 +733,55 @@ fn like_for_like_values<'a>(
     (to_f64(historic), to_f64(current))
 }
 
-/// Base-currency totals of a portfolio, see [`Portfolio::value_breakdown`].
+/// The parts of the total value. All amounts are in the base currency.
+///
+/// Created by [`Portfolio::value_breakdown`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct ValueBreakdown {
+    /// The total value.
     pub total: Decimal,
+    /// The value of all cash positions.
     pub cash: Decimal,
+    /// The value of all other positions.
     pub securities: Decimal,
-    /// Total at the previous close (unchanged value where no daily change is known).
+    /// The total at the previous close. Positions without a previous close
+    /// count with their current value.
     pub previous_day: Decimal,
 }
 
 impl ValueBreakdown {
-    /// Change of the total since the previous close.
+    /// Returns the change of the total since the previous close.
     pub fn day_pnl(&self) -> f64 {
         to_f64(self.total.saturating_sub(self.previous_day))
     }
 
-    /// [`Self::day_pnl`] in percent of the previous-close total, 0 when that is not positive.
+    /// Returns the change of the total since the previous close in percent.
+    ///
+    /// Returns 0 if the previous total was not positive.
     pub fn day_percent(&self) -> f64 {
         percent_change(self.total, self.previous_day).map_or(0.0, to_f64)
     }
 }
 
-/// `(name, %day, day pnl)` of one position.
+/// The name of a position, its change since the previous close in percent, and
+/// the same change in the base currency.
 pub type Mover<T> = (T, f64, f64);
 
-/// Split `(name, %day, day pnl)` movers into the top `n` gainers (largest
-/// positive %day first) and top `n` losers (most negative first). A position
-/// is in at most one list; an unchanged one (0%) is in neither.
+/// Returns the `n` largest gains and the `n` largest losses, in this order.
+///
+/// Each list starts with the largest change in percent. A position that did not
+/// change is in neither.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::portfolio::top_movers;
+///
+/// let movers = vec![("A", 1.0, 10.0), ("B", -2.0, -5.0), ("C", 3.0, 1.0)];
+/// let (gainers, losers) = top_movers(movers, 1);
+/// assert_eq!(gainers, vec![("C", 3.0, 1.0)]);
+/// assert_eq!(losers, vec![("B", -2.0, -5.0)]);
+/// ```
 pub fn top_movers<T: Clone>(movers: Vec<Mover<T>>, n: usize) -> (Vec<Mover<T>>, Vec<Mover<T>>) {
     let mut gainers: Vec<_> = movers.iter().filter(|m| m.1 > 0.0).cloned().collect();
     gainers.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
@@ -718,7 +792,10 @@ pub fn top_movers<T: Clone>(movers: Vec<Mover<T>>, n: usize) -> (Vec<Mover<T>>, 
     (gainers, losers)
 }
 
-/// Percentage return from `historic` to `current`; `None` if `historic <= 0`.
+/// Returns the change from `historic` to `current` in percent.
+///
+/// Returns `None` if `historic` is not positive or one of them is not a finite
+/// number.
 pub fn period_return_percent(current: f64, historic: f64) -> Option<f64> {
     if historic.is_finite() && current.is_finite() {
         percent_change(dec(current), dec(historic)).map(to_f64)
@@ -1042,7 +1119,7 @@ mod tests {
         out
     }
 
-    /// Compare with `tests/snapshots/<name>.snap`; `UPDATE_SNAPSHOTS=1` rewrites it.
+    /// Compare with `tests/snapshots/<name>.snap`. `UPDATE_SNAPSHOTS=1` rewrites it.
     fn assert_snapshot(name: &str, actual: &str) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/snapshots")

@@ -1,3 +1,5 @@
+//! The `decision` command.
+
 use clap::ArgMatches;
 use eyre::{bail, Result};
 use std::path::Path;
@@ -7,6 +9,12 @@ use crate::decision::generate_decision_draft;
 use crate::document::{decision_path, write_dated_document, DEFAULT_DECISION_TITLE};
 use crate::AppConfig;
 
+/// Runs `decision draft`.
+///
+/// # Errors
+///
+/// Returns an error if the portfolio file is not valid, or if the record
+/// already exists or cannot be written.
 pub async fn handle_decision(sub_matches: &ArgMatches, cfg: &AppConfig) -> Result<()> {
     match sub_matches.subcommand() {
         Some(("draft", draft_matches)) => {

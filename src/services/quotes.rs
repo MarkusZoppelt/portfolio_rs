@@ -1,7 +1,11 @@
-//! Quote and FX lookups behind a trait, so network access can be faked in tests.
+//! Sources for prices and exchange rates.
 //!
-//! Every lookup sends only a ticker or FX symbol (e.g. `EURUSD=X`). FX rates are
-//! fetched through [`QuoteProvider::latest`] like any other symbol.
+//! [`QuoteProvider`] is the interface that every source implements. Programs
+//! normally use [`AnyProvider`], which selects a source at run time. Tests can
+//! use [`FixtureProvider`], which needs no network.
+//!
+//! A request contains only the symbol of a ticker or a currency pair, such as
+//! `EURUSD=X`. Exchange rates are requested in the same way as prices.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -9,31 +13,36 @@ use std::future::Future;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer};
 
-/// Latest usable (positive) price of a symbol and its quote currency.
+/// The latest price of a symbol.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Quote {
+    /// The price. Always positive.
     pub price: f64,
+    /// The currency of the price, if it is known.
     #[serde(default)]
     pub currency: Option<String>,
-    /// When the price was set (RFC 3339), if the provider reports it.
+    /// The time of the price as an RFC 3339 string, if it is known.
     #[serde(default, alias = "asOf")]
     pub as_of: Option<String>,
-    /// Where the price came from (set by the provider, never deserialized).
+    /// Where the price came from. This is not part of a fixture file.
     #[serde(skip)]
     pub source: PriceSource,
 }
 
-/// Origin of a price: a live provider fetch, the last-known-price cache, or a
-/// test fixture.
+/// Where a price came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PriceSource {
+    /// A successful request to the quote source.
     #[default]
     Live,
+    /// The cache of last known prices.
     Cache,
+    /// A fixture with fixed prices.
     Fixture,
 }
 
 impl PriceSource {
+    /// Returns the source as lowercase text, such as `live`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Live => "live",
@@ -43,19 +52,24 @@ impl PriceSource {
     }
 }
 
+/// The reason why there is no price.
 #[derive(Debug, thiserror::Error)]
 pub enum QuoteError {
+    /// The source has no usable price for this symbol.
     #[error("no quote available for {0}")]
     Unavailable(String),
+    /// The request failed. Contains the error message.
     #[error("quote lookup failed: {0}")]
     Provider(String),
 }
 
-/// One daily bar: the exchange-local trading date and its close.
+/// The closing price of one trading day.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct DailyBar {
+    /// The date in the time zone of the exchange.
     #[serde(deserialize_with = "de_date")]
     pub date: NaiveDate,
+    /// The closing price.
     pub close: f64,
 }
 
@@ -68,8 +82,22 @@ fn usable(bar: &&DailyBar) -> bool {
     bar.close > 0.0 && bar.close.is_finite()
 }
 
-/// Close of the first trading day on or after `date` (the price a buy on
-/// `date` got, also when it falls on a weekend or holiday).
+/// Returns the closing price of the first trading day on or after `date`.
+///
+/// This is the price for a purchase on `date`, even if the exchange was closed
+/// that day.
+///
+/// # Examples
+///
+/// ```
+/// use chrono::NaiveDate;
+/// use portfolio_rs::services::quotes::{first_close_on_or_after, DailyBar};
+///
+/// let monday = NaiveDate::from_ymd_opt(2026, 1, 5).unwrap();
+/// let sunday = NaiveDate::from_ymd_opt(2026, 1, 4).unwrap();
+/// let bars = [DailyBar { date: monday, close: 100.0 }];
+/// assert_eq!(first_close_on_or_after(&bars, sunday), Some(100.0));
+/// ```
 pub fn first_close_on_or_after(bars: &[DailyBar], date: NaiveDate) -> Option<f64> {
     bars.iter()
         .filter(usable)
@@ -78,8 +106,9 @@ pub fn first_close_on_or_after(bars: &[DailyBar], date: NaiveDate) -> Option<f64
         .map(|b| b.close)
 }
 
-/// Close of the last trading day strictly before `date` (the value a period
-/// starting on `date` is measured from).
+/// Returns the closing price of the last trading day before `date`.
+///
+/// This is the starting value of a period that begins on `date`.
 pub fn last_close_before(bars: &[DailyBar], date: NaiveDate) -> Option<f64> {
     bars.iter()
         .filter(usable)
@@ -88,20 +117,26 @@ pub fn last_close_before(bars: &[DailyBar], date: NaiveDate) -> Option<f64> {
         .map(|b| b.close)
 }
 
-/// Source of quotes. Implementations must not print.
+/// A source of prices.
+///
+/// An implementation must not print anything. The MCP server uses the standard
+/// output for its protocol.
 pub trait QuoteProvider: Send + Sync + 'static {
-    /// Latest positive close and its currency.
+    /// Returns the latest price of `symbol`.
     fn latest(&self, symbol: &str) -> impl Future<Output = Result<Quote, QuoteError>> + Send;
-    /// Previous close, used for the daily change.
+    /// Returns the closing price of the previous trading day.
     fn previous_close(&self, symbol: &str) -> impl Future<Output = Result<f64, QuoteError>> + Send;
-    /// Close used to fill a purchase on `date` (first trading day on or after it).
+    /// Returns the closing price for a purchase on `date`.
+    ///
+    /// This is the first trading day on or after `date`.
     fn close_on(
         &self,
         symbol: &str,
         date: DateTime<Utc>,
     ) -> impl Future<Output = Result<f64, QuoteError>> + Send;
-    /// Close of the first trading day on or after `date` (purchase prices).
-    /// Defaults to [`Self::close_on`].
+    /// Returns the closing price of the first trading day on or after `date`.
+    ///
+    /// The default implementation calls [`QuoteProvider::close_on`].
     fn close_on_or_after(
         &self,
         symbol: &str,
@@ -109,8 +144,10 @@ pub trait QuoteProvider: Send + Sync + 'static {
     ) -> impl Future<Output = Result<f64, QuoteError>> + Send {
         self.close_on(symbol, date)
     }
-    /// Close of the last trading day before `date` (period start values).
-    /// Defaults to [`Self::close_on`].
+    /// Returns the closing price of the last trading day before `date`.
+    ///
+    /// The default implementation calls [`QuoteProvider::close_on`]. A source
+    /// that knows past prices should replace it.
     fn close_before(
         &self,
         symbol: &str,
@@ -118,34 +155,41 @@ pub trait QuoteProvider: Send + Sync + 'static {
     ) -> impl Future<Output = Result<f64, QuoteError>> + Send {
         self.close_on(symbol, date)
     }
-    /// Display name. Never fatal: `None` when unknown.
+    /// Returns the name of the company or fund, if it is known.
     fn name(&self, symbol: &str) -> impl Future<Output = Option<String>> + Send;
-    /// Last known price and currency regardless of age (the quote cache);
-    /// only used to estimate excluded values, never as a current price.
+    /// Returns the last known price and its currency, no matter how old it is.
+    ///
+    /// It is only used for estimates and never as a current price. The default
+    /// implementation returns `None`.
     fn last_known(&self, _symbol: &str) -> Option<(f64, Option<String>)> {
         None
     }
-    /// As-of (else fetched-at) of [`Self::last_known`]'s entry.
+    /// Returns the time of the price from [`QuoteProvider::last_known`].
+    ///
+    /// The default implementation returns `None`.
     fn last_known_as_of(&self, _symbol: &str) -> Option<String> {
         None
     }
-    /// Quotes come from a fixture (tests, demos), not the network.
+    /// Returns `true` if the prices come from a fixture.
+    ///
+    /// The default implementation returns `false`.
     fn is_fixture(&self) -> bool {
         false
     }
 }
 
-/// Yahoo Finance, using the process-wide caches in [`crate::position`].
+/// Prices from Yahoo Finance.
 ///
-/// Its [`QuoteProvider`] impl is network glue in `yahoo_io.rs`; the historic
-/// lookups it delegates to ([`bars_close_on_or_after`], [`bars_close_before`])
-/// live here.
+/// If a request fails, the last successful response of the same process is
+/// used.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YahooProvider;
 
-/// Daily bars of a symbol in `[from, to]`, dated in the exchange's time zone:
-/// the one fetch the historic lookups need.
+/// A source of daily closing prices. This is all that the lookups of past
+/// prices need.
 pub(crate) trait DailyBarSource: Sync {
+    /// Returns the closing prices from `from` to `to`, with dates in the time
+    /// zone of the exchange.
     fn daily_bars(
         &self,
         symbol: &str,
@@ -154,7 +198,7 @@ pub(crate) trait DailyBarSource: Sync {
     ) -> impl Future<Output = Result<Vec<DailyBar>, QuoteError>> + Send;
 }
 
-/// Purchase price on `date`: the first close in the week from `date`.
+/// Returns the first close in the week after `date`, from a request to `source`.
 pub(crate) async fn bars_close_on_or_after(
     source: &impl DailyBarSource,
     symbol: &str,
@@ -167,7 +211,8 @@ pub(crate) async fn bars_close_on_or_after(
         .ok_or_else(|| QuoteError::Unavailable(symbol.to_string()))
 }
 
-/// Period start value: the last close in the ten days before `date`.
+/// Returns the last close in the ten days before `date`, from a request to
+/// `source`.
 pub(crate) async fn bars_close_before(
     source: &impl DailyBarSource,
     symbol: &str,
@@ -187,28 +232,57 @@ pub(crate) async fn bars_close_before(
         .ok_or_else(|| QuoteError::Unavailable(symbol.to_string()))
 }
 
-/// Fixed prices from memory or JSON, for tests and fixtures.
+/// Fixed prices for tests and demos.
 ///
-/// JSON shape: `{"latest": {"SYM": {"price": 1.0, "currency": "USD"}},
-/// "previous_close": {"SYM": 1.0}, "close_on": {"SYM": 1.0}, "names": {"SYM": "Name"},
-/// "history": {"SYM": [{"date": "2025-01-02", "close": 1.0}]}}`.
-/// Historic lookups use `history` when the symbol has bars; otherwise
-/// `close_on`, which ignores the date.
+/// Every field is a map with the symbol as its key. A lookup of a past price
+/// uses `history` if the symbol is in it, and `close_on` otherwise.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::{FixtureProvider, QuoteProvider};
+///
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let quotes = FixtureProvider::from_json(
+///     r#"{
+///         "latest": {"FAKE": {"price": 100.0, "currency": "EUR"}},
+///         "previous_close": {"FAKE": 99.0},
+///         "names": {"FAKE": "Fake Fund"},
+///         "history": {"FAKE": [{"date": "2025-01-02", "close": 80.0}]}
+///     }"#,
+/// )?;
+/// assert_eq!(quotes.latest("FAKE").await?.price, 100.0);
+/// assert!(quotes.latest("OTHER").await.is_err());
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FixtureProvider {
+    /// The latest prices.
     #[serde(default)]
     pub latest: HashMap<String, Quote>,
+    /// The closing prices of the previous trading day.
     #[serde(default)]
     pub previous_close: HashMap<String, f64>,
+    /// Past closing prices for symbols without a `history`. They apply to every
+    /// date.
     #[serde(default)]
     pub close_on: HashMap<String, f64>,
+    /// The names of the symbols.
     #[serde(default)]
     pub names: HashMap<String, String>,
+    /// Closing prices by date.
     #[serde(default)]
     pub history: HashMap<String, Vec<DailyBar>>,
 }
 
 impl FixtureProvider {
+    /// Reads a fixture from JSON. All fields are optional.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `json` is not valid or a field has the wrong type.
     pub fn from_json(json: &str) -> serde_json::Result<Self> {
         serde_json::from_str(json)
     }
@@ -222,6 +296,7 @@ impl TryFrom<serde_json::Map<String, serde_json::Value>> for FixtureProvider {
     }
 }
 
+/// Returns the price of `symbol` in `map`, if it is usable.
 fn lookup(map: &HashMap<String, f64>, symbol: &str) -> Result<f64, QuoteError> {
     map.get(symbol)
         .copied()
@@ -267,27 +342,34 @@ impl QuoteProvider for FixtureProvider {
     }
 }
 
-/// Runtime-selected provider (the trait itself is not object safe).
+/// A quote source that is selected at run time.
+///
+/// [`QuoteProvider`] cannot be used as a trait object. This enum wraps all
+/// sources that the program supports.
 #[derive(Debug, Clone, Default)]
 pub enum AnyProvider {
+    /// Prices from Yahoo Finance.
     #[default]
     Yahoo,
+    /// No prices at all. Never uses the network.
     Offline,
+    /// Fixed prices for tests and demos.
     Fixture(Box<FixtureProvider>),
-    /// Another provider behind the last-known-price cache.
+    /// Another source, with a cache for prices that cannot be loaded.
     Cached(std::sync::Arc<crate::services::quote_cache::CachedProvider>),
 }
 
-/// Environment variable that selects the quote source.
+/// The environment variable that selects the quote source.
 ///
-/// `yahoo` (or unset) uses Yahoo Finance, `offline` makes every lookup fail
-/// without network access, and `fixture:<path>` serves prices from a
-/// [`FixtureProvider`] JSON file.
+/// - `yahoo`, or no value: Yahoo Finance.
+/// - `offline`: no prices and no network access.
+/// - `fixture:<path>`: the prices in a JSON file. See [`FixtureProvider`] for
+///   the format.
 pub const QUOTES_ENV: &str = "PORTFOLIO_RS_QUOTES";
 
 impl AnyProvider {
-    /// `yahoo`, `offline`, `fixture` or `cache` (the wrapped provider's name
-    /// for a cached provider).
+    /// Returns `yahoo`, `offline` or `fixture`. For a cached source, this is the
+    /// name of the source behind the cache.
     pub fn source_name(&self) -> &'static str {
         match self {
             Self::Yahoo => "yahoo",
@@ -297,7 +379,9 @@ impl AnyProvider {
         }
     }
 
-    /// Write the last-known-price cache, if this provider has one.
+    /// Saves the cache of last known prices, if there is one.
+    ///
+    /// A failure is printed as a warning.
     pub fn flush_cache(&self) {
         if let Self::Cached(c) = self {
             if let Err(e) = c.flush() {
@@ -306,7 +390,22 @@ impl AnyProvider {
         }
     }
 
-    /// Parse a [`QUOTES_ENV`] value.
+    /// Parses a value of the environment variable in [`QUOTES_ENV`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if `spec` is not a known value or the fixture file
+    /// cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use portfolio_rs::AnyProvider;
+    ///
+    /// assert_eq!(AnyProvider::from_spec("offline")?.source_name(), "offline");
+    /// assert!(AnyProvider::from_spec("unknown").is_err());
+    /// # Ok::<(), String>(())
+    /// ```
     pub fn from_spec(spec: &str) -> Result<Self, String> {
         let spec = spec.trim();
         match spec {
@@ -327,10 +426,11 @@ impl AnyProvider {
         }
     }
 
-    /// The provider selected by [`QUOTES_ENV`], resolved once per process.
+    /// Returns the source that the user selected with [`QUOTES_ENV`].
     ///
-    /// An invalid value never falls back to the network: it prints a warning
-    /// and uses [`AnyProvider::Offline`].
+    /// The variable is read once. If its value is not valid, this prints a
+    /// warning and returns [`AnyProvider::Offline`], so that a typo never
+    /// causes network requests.
     pub fn configured() -> &'static AnyProvider {
         static CONFIGURED: std::sync::OnceLock<AnyProvider> = std::sync::OnceLock::new();
         CONFIGURED.get_or_init(|| {
@@ -412,8 +512,8 @@ impl QuoteProvider for AnyProvider {
     }
 }
 
-/// A non-cached provider: what an [`AnyProvider`] resolves to below the
-/// quote cache. `Y` is the Yahoo backend ([`YahooProvider`] outside tests).
+/// A source without a cache. `Y` is [`YahooProvider`] everywhere except in
+/// tests.
 enum Base<'a, Y> {
     Yahoo(&'a Y),
     Offline,
@@ -466,7 +566,8 @@ impl<Y: QuoteProvider> Base<'_, Y> {
 /// wraps (a cached provider inside a cache is treated as offline). Kept
 /// separate from [`AnyProvider`]'s impl so the future types are not recursive.
 impl AnyProvider {
-    /// Resolve to a non-cached provider, with `yahoo` as the Yahoo backend.
+    /// Returns the source behind the cache, with `yahoo` as the Yahoo source. A
+    /// cache inside a cache counts as offline.
     fn base<'a, Y>(&'a self, yahoo: &'a Y) -> Base<'a, Y> {
         match self {
             Self::Yahoo => Base::Yahoo(yahoo),
@@ -504,7 +605,7 @@ impl AnyProvider {
     }
 }
 
-/// Never touches the network; every lookup is unavailable.
+/// A source that has no prices and never uses the network.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OfflineProvider;
 
