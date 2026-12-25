@@ -108,14 +108,19 @@ impl AppState {
         let data = load_portfolio_file(path)
             .wrap_err_with(|| format!("failed to load portfolio file: {path}"))?;
         {
+            // Change both under their locks. A save in between would write the
+            // old positions to the new file.
             let mut file_path = self.file_path.write().await;
+            let mut positions_json = self.positions_json.write().await;
             *file_path = Some(path.to_string());
+            *positions_json = with_position_ids(data);
+            self.invalidate_portfolio_cache().await;
         }
         {
             let mut workspace_dir = self.workspace_dir.write().await;
             *workspace_dir = None;
         }
-        self.set_positions_json(data).await;
+        self.refresh_prices().await;
         Ok(())
     }
 
@@ -215,6 +220,7 @@ impl AppState {
         {
             let mut positions_json = self.positions_json.write().await;
             *positions_json = json;
+            self.invalidate_portfolio_cache().await;
         }
         self.refresh_prices().await;
     }
@@ -323,11 +329,12 @@ impl AppState {
     /// never be written to disk. The write is atomic and keeps a single
     /// `.bak` beside the file.
     pub async fn save(&self) -> Result<()> {
-        let path = self
-            .file_path
-            .read()
-            .await
-            .clone()
+        // Hold both locks until the file is written. Otherwise another file
+        // could be loaded in between, or a slower save could replace a newer
+        // file with older positions.
+        let file_path = self.file_path.read().await;
+        let path = file_path
+            .as_deref()
             .ok_or_else(|| eyre!("no portfolio file is loaded"))?;
         if path.ends_with(".gpg") {
             bail!(
@@ -336,14 +343,12 @@ impl AppState {
                 path
             );
         }
-        // Hold the lock until the file is written. Otherwise a slower save
-        // could replace a newer file with older positions.
         let mut guard = self.positions_json.write().await;
         // Give legacy positions stable ids on first write.
         *guard = with_position_ids(std::mem::take(&mut *guard));
         // Atomic replace + one backup: a crash must not leave the portfolio
         // file truncated or empty.
-        write_atomic_with_backup(Path::new(&path), guard.as_bytes())
+        write_atomic_with_backup(Path::new(path), guard.as_bytes())
             .wrap_err_with(|| format!("failed to write portfolio file: {path}"))?;
         Ok(())
     }
@@ -1888,6 +1893,51 @@ mod tests {
         assert_eq!(state.currency().await, "USD");
         assert!(state.portfolio_cache.read().await.is_none());
         assert!(state.portfolio().await.positions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_loading_drops_the_previous_portfolio() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, "not json").unwrap();
+        let state = offline_state();
+        let cash = r#"[{"Name": "Cash", "AssetClass": "Cash", "Amount": 1}]"#;
+        state.set_positions_json(cash.to_string()).await;
+        assert_eq!(state.get_positions().await.len(), 1);
+        state.load_file(broken.to_str().unwrap()).await.unwrap();
+        assert!(state.get_positions().await.is_empty());
+
+        state.set_positions_json(cash.to_string()).await;
+        assert_eq!(state.get_positions().await.len(), 1);
+        state.set_positions_json("not json".to_string()).await;
+        assert!(state.get_positions().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_save_while_loading_keeps_the_files_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = dir.path().join(name).to_string_lossy().into_owned();
+            let json = format!(r#"[{{"Name": "{name}", "AssetClass": "Cash", "Amount": 1}}]"#);
+            std::fs::write(&path, json).unwrap();
+            path
+        };
+        let (old, new) = (file("old"), file("new"));
+        let state = offline_state();
+        state.load_file(&old).await.unwrap();
+
+        // Pause the load halfway, and save at that moment.
+        let paused = state.workspace_dir.read().await;
+        let save = async {
+            state.save().await.unwrap();
+            drop(paused);
+        };
+        let (loaded, ()) = tokio::join!(state.load_file(&new), save);
+        loaded.unwrap();
+        for (path, name) in [(old, "old"), (new, "new")] {
+            let saved = std::fs::read_to_string(path).unwrap();
+            assert!(saved.contains(&format!(r#""{name}""#)), "{name}: {saved}");
+        }
     }
 
     #[tokio::test]
