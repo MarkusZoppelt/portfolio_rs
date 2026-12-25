@@ -9,14 +9,15 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use yahoo_finance_api as yahoo;
 
-use crate::money::{dec, div, percent_change, sum, to_f64, Decimal};
+use crate::money::{dec, div, percent_change, saturating_sum, to_f64, Decimal};
 use crate::services::quotes::{DailyBar, Quote, QuoteError, QuoteProvider};
 
 #[path = "position_io.rs"]
 mod io;
-pub(crate) use io::connector as yahoo_connector;
 pub use io::get_historic_price;
-pub(crate) use io::{yahoo_daily_bars, yahoo_latest, yahoo_name, yahoo_previous_close};
+pub(crate) use io::{
+    yahoo_connector, yahoo_daily_bars, yahoo_latest, yahoo_name, yahoo_previous_close,
+};
 
 // Caches for Yahoo API requests: the last successful response, used when a fetch fails.
 type Cache<K, V> = LazyLock<Mutex<HashMap<K, V>>>;
@@ -416,8 +417,10 @@ impl PortfolioPosition {
         }
     }
 
-    /// Base-currency value of the held quantity at `price` (quote currency)
-    /// and the current FX rate.
+    /// Value of the held quantity at `price`, in the base currency.
+    ///
+    /// `price` is in the quote currency and is converted with the current
+    /// exchange rate.
     pub(crate) fn value_at(&self, price: Decimal) -> Decimal {
         price
             .saturating_mul(self.quantity_dec())
@@ -435,7 +438,7 @@ impl PortfolioPosition {
         if self.purchases.is_empty() {
             self.amount
         } else {
-            sum(self.purchases.iter().map(|p| p.quantity))
+            saturating_sum(self.purchases.iter().map(|p| p.quantity))
         }
     }
 
@@ -724,9 +727,6 @@ pub fn from_string(data: &str) -> Result<Vec<PortfolioPosition>> {
 }
 
 /// Calendar date of a bar timestamp in the exchange's time zone.
-/// Years a purchase date may have, see [`parse_purchase_date`].
-const PURCHASE_YEARS: std::ops::RangeInclusive<i32> = 1800..=2999;
-
 fn exchange_date(response: &yahoo::YResponse, timestamp: i64) -> Option<NaiveDate> {
     let offset = response.metadata().map_or(0, |m| i64::from(m.gmtoffset));
     Some(DateTime::from_timestamp(timestamp + offset, 0)?.date_naive())
@@ -750,17 +750,36 @@ fn previous_close_at(response: &yahoo::YResponse, now: DateTime<Utc>) -> Option<
         .map(|q| q.close)
 }
 
-/// Midnight UTC of a purchase date: `YYYY-MM-DD`, `YYYY/MM/DD` or `DD-MM-YYYY`.
+/// The years that [`parse_purchase_date`] accepts.
+const VALID_PURCHASE_YEARS: std::ops::RangeInclusive<i32> = 1800..=2999;
+
+/// Parse the date of a purchase and return midnight UTC on that day.
 ///
-/// A year no purchase can have (a typo such as `0205`) is not a date either:
-/// charts and quote lookups would run from it, and far ones overflow.
+/// The accepted formats are `YYYY-MM-DD`, `YYYY/MM/DD` and `DD-MM-YYYY`.
+/// Spaces before and after the date are ignored.
+///
+/// Returns `None` for any other text, and for a year before 1800 or after
+/// 2999. Such a year is almost certainly a typo, and charts would otherwise
+/// start there.
+///
+/// # Examples
+///
+/// ```
+/// use portfolio_rs::position::parse_purchase_date;
+///
+/// let date = parse_purchase_date("2025-03-01").unwrap();
+/// assert_eq!(date.to_rfc3339(), "2025-03-01T00:00:00+00:00");
+/// assert_eq!(parse_purchase_date("01-03-2025"), Some(date));
+///
+/// assert_eq!(parse_purchase_date("0205-03-01"), None);
+/// ```
 pub fn parse_purchase_date(date_str: &str) -> Option<DateTime<Utc>> {
     let s = date_str.trim();
     let parsed = NaiveDate::parse_from_str(s, "%Y-%m-%d")
         .or_else(|_| NaiveDate::parse_from_str(s, "%Y/%m/%d"))
         .or_else(|_| NaiveDate::parse_from_str(s, "%d-%m-%Y"))
         .ok()
-        .filter(|date| PURCHASE_YEARS.contains(&date.year()))?;
+        .filter(|date| VALID_PURCHASE_YEARS.contains(&date.year()))?;
     Utc.with_ymd_and_hms(parsed.year(), parsed.month(), parsed.day(), 0, 0, 0)
         .single()
 }
@@ -975,17 +994,27 @@ pub async fn handle_position(
     Ok(handle_position_with(crate::services::quotes::AnyProvider::configured(), position).await)
 }
 
-/// Historic closes requested together for one position. Positions are loaded
-/// in parallel too, so keep it small.
-const PURCHASE_LOOKUPS_AT_ONCE: usize = 4;
+/// How many purchase prices to look up at the same time for one position.
+///
+/// Positions are loaded in parallel as well, so the total number of requests
+/// can be this many times the number of positions.
+const MAX_CONCURRENT_PURCHASE_LOOKUPS: usize = 4;
 
-/// Estimate the price of a dated purchase recorded without one.
-async fn fill_estimated_price<P: QuoteProvider>(provider: &P, ticker: &str, p: &mut Purchase) {
-    let needs_price = p.price.is_none_or(|v| v <= Decimal::ZERO) && p.quantity != Decimal::ZERO;
-    let date = p.date.as_deref().and_then(parse_purchase_date);
+/// Estimate the price of a purchase that has a date but no recorded price.
+///
+/// The estimate is the closing price of that day. Without a usable date or
+/// quote, the purchase stays unchanged.
+async fn fill_estimated_price<P: QuoteProvider>(
+    provider: &P,
+    ticker: &str,
+    purchase: &mut Purchase,
+) {
+    let has_price = purchase.price.is_some_and(|price| price > Decimal::ZERO);
+    let needs_price = !has_price && purchase.quantity != Decimal::ZERO;
+    let date = purchase.date.as_deref().and_then(parse_purchase_date);
     if let Some(date) = date.filter(|_| needs_price) {
         if let Ok(close) = provider.close_on(ticker, date).await {
-            p.estimated_price = Some(dec(close.max(0.0)));
+            purchase.estimated_price = Some(dec(close.max(0.0)));
         }
     }
 }
@@ -1015,7 +1044,10 @@ pub async fn handle_position_with<P: QuoteProvider>(
         // Purchase prices are needed even without a current price: the cost
         // basis sizes an excluded position (Finance N1/N3). Sells get one too,
         // so their proceeds are known to performance (Finance retest N1).
-        for chunk in position.purchases.chunks_mut(PURCHASE_LOOKUPS_AT_ONCE) {
+        for chunk in position
+            .purchases
+            .chunks_mut(MAX_CONCURRENT_PURCHASE_LOOKUPS)
+        {
             let lookups = chunk
                 .iter_mut()
                 .map(|p| fill_estimated_price(provider, ticker, p));

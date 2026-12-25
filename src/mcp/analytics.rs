@@ -3,7 +3,7 @@
 //! Everything here works on an already priced [`Portfolio`]; nothing does I/O.
 
 use super::dto::*;
-use crate::money::{dec, div, percent_of, sum, to_f64, Decimal};
+use crate::money::{dec, div, percent_of, saturating_sum, to_f64, Decimal};
 use crate::policy::{is_same_asset_class, Policy};
 use crate::portfolio::Portfolio;
 use crate::position::{parse_purchase_date, ExcludedBasis, PortfolioPosition, PriceStatus};
@@ -104,7 +104,7 @@ pub fn value_base(p: &PortfolioPosition) -> Option<Decimal> {
 }
 
 fn total_known(positions: &[&PortfolioPosition]) -> Decimal {
-    sum(positions.iter().filter_map(|p| value_base(p)))
+    saturating_sum(positions.iter().filter_map(|p| value_base(p)))
 }
 
 /// Portfolio-level cost basis and PnL, in the same scope as the CLI
@@ -132,7 +132,7 @@ fn sum_known(
     let parts: Vec<Option<Decimal>> = scope.iter().map(|p| part(p)).collect();
     *partial |= parts.iter().any(Option::is_none);
     let known: Vec<Decimal> = parts.into_iter().flatten().collect();
-    (!known.is_empty() || scope.is_empty()).then(|| sum(known))
+    (!known.is_empty() || scope.is_empty()).then(|| saturating_sum(known))
 }
 
 pub fn portfolio_pnl(portfolio: &Portfolio) -> PortfolioPnl {
@@ -524,7 +524,7 @@ fn excluded_max(p: &PortfolioPosition) -> Option<Decimal> {
 fn sum_max<'a>(it: impl Iterator<Item = &'a &'a PortfolioPosition>) -> Option<Decimal> {
     it.map(|p| excluded_max(p))
         .collect::<Option<Vec<_>>>()
-        .map(sum)
+        .map(saturating_sum)
 }
 
 /// Share range of a part `priced` (plus own excluded positions up to
@@ -631,7 +631,7 @@ pub fn allocation_with(
         _ if excluded.is_empty() => (Some(0.0), None),
         None => (None, None),
         Some(est) => {
-            let e = sum(est.iter().map(|(v, _)| *v));
+            let e = saturating_sum(est.iter().map(|(v, _)| *v));
             let basis = if est
                 .iter()
                 .any(|(_, b)| *b == ExcludedBasis::CostBasisAssumedBase)
@@ -667,9 +667,9 @@ pub fn allocation_with(
             Some(v.saturating_mul(dec(f)))
         })
         .collect::<Option<Vec<_>>>()
-        .map(sum);
+        .map(saturating_sum);
     let estimates = excluded.iter().filter_map(|p| p.excluded_estimate());
-    let with_excluded = total.saturating_add(sum(estimates.map(|(v, _)| v)));
+    let with_excluded = total.saturating_add(saturating_sum(estimates.map(|(v, _)| v)));
     let materiality_share =
         weighted.map(|w| pct(percent_of(w, with_excluded).unwrap_or(Decimal::ZERO)));
     let immaterial = !complete && materiality_share.is_some_and(|v| v < min_share);
@@ -979,7 +979,7 @@ pub fn check_policy_with(
     let class_priced = |class: &str| -> Decimal {
         let positions = portfolio.positions.iter();
         let of_class = positions.filter(|p| is_same_asset_class(p.get_asset_class(), class));
-        sum(of_class.filter_map(value_base))
+        saturating_sum(of_class.filter_map(value_base))
     };
     let range_detail = |c: &ClassAllocation| {
         json!({ "actualPercentMin": c.actual_percent_min, "actualPercentMax": c.actual_percent_max,
@@ -1093,7 +1093,7 @@ pub fn check_policy_with(
     let mut possible: Vec<serde_json::Value> = Vec::new();
     if let Some(min) = c.minimum_cash_amount {
         let cash = portfolio.positions.iter().filter(|p| p.is_cash());
-        let cash = sum(cash.map(PortfolioPosition::balance_dec));
+        let cash = saturating_sum(cash.map(PortfolioPosition::balance_dec));
         let passed = cash >= dec(min);
         checks.push(ConstraintCheckRow {
             code: "cash_below_minimum_amount".into(),

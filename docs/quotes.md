@@ -20,6 +20,12 @@ change) is the newest close dated before today in the exchange's time zone.
 The MCP server and HTTP API also keep a last-known-price cache next to the
 positions file; see [MCP server](mcp.md#last-known-price-cache).
 
+A purchase without a price gets the closing price of its date, or of the next
+trading day. This is only an estimate and is never saved to your file. A long
+running program, such as the MCP server, reuses the price for a day if the
+purchase is more than about a week old. Newer purchases, and dates for which
+Yahoo returned no price, are requested again on every refresh.
+
 ## Base currency
 
 `currency` in the [config file](configuration.md) (default `EUR`) is the base

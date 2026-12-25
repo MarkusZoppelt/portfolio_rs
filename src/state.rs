@@ -29,7 +29,7 @@ use crate::{
     document::{
         decision_path, today, weekly_report_path, write_dated_document, DEFAULT_DECISION_TITLE,
     },
-    error::InvalidPosition,
+    error::InvalidPositionError,
     load_portfolio_file,
     policy::{AllocationTarget, Constraints, Policy, RiskProfile},
     report::generate_markdown_report,
@@ -228,13 +228,11 @@ impl AppState {
             return;
         }
         let portfolio = self.fetch_portfolio().await;
-        // Only add names to the positions as they are now: they may have been
-        // edited while the quotes were loading, so never write back a copy
-        // taken before the fetch.
+        // The positions may have been edited while the quotes were loading.
+        // Add the names to the current positions, not to the ones that were
+        // read before the fetch.
         let mut positions_json = self.positions_json.write().await;
-        if let Some(named) = with_fetched_names(&positions_json, &portfolio) {
-            *positions_json = named;
-        }
+        add_fetched_names(&mut positions_json, &portfolio);
     }
 
     /// Why the loaded positions JSON does not parse, or `None` when it does.
@@ -274,15 +272,19 @@ impl AppState {
         crate::position::mark_stale(&mut portfolio, self.stale_after_days);
         self.quotes.flush_cache();
         *self.network_status.write().await = status;
-        self.cache_portfolio(&portfolio, &json, &currency).await;
+        self.cache_portfolio_if_current(&portfolio, &json, &currency)
+            .await;
         portfolio
     }
 
-    /// Cache `portfolio`, valued from `json` in `currency`, unless either was
-    /// changed in the meantime: the edit already dropped the cache, and the
-    /// next read must see it.
-    async fn cache_portfolio(&self, portfolio: &Portfolio, json: &str, currency: &str) {
-        // Held until the cache is written, so an edit cannot slip in between.
+    /// Cache `portfolio` if it still matches the current state.
+    ///
+    /// `json` and `currency` are the positions and base currency it was
+    /// created from. If one of them changed since then, `portfolio` is out of
+    /// date and the cache stays empty.
+    async fn cache_portfolio_if_current(&self, portfolio: &Portfolio, json: &str, currency: &str) {
+        // Hold both locks until the cache is written. An edit then has to
+        // wait, and clears the cache afterwards.
         let positions_json = self.positions_json.read().await;
         let current_currency = self.currency.read().await;
         if *positions_json == json && *current_currency == currency {
@@ -334,8 +336,8 @@ impl AppState {
                 path
             );
         }
-        // Held until the file is written, so concurrent saves cannot leave an
-        // older version on disk.
+        // Hold the lock until the file is written. Otherwise a slower save
+        // could replace a newer file with older positions.
         let mut guard = self.positions_json.write().await;
         // Give legacy positions stable ids on first write.
         *guard = with_position_ids(std::mem::take(&mut *guard));
@@ -467,12 +469,20 @@ impl AppState {
         }
     }
 
+    /// Add a position and return it with its new id.
+    ///
+    /// The change is in memory only. Call [`AppState::save`] to write it to
+    /// the portfolio file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InvalidPositionError`] if `req` contains an unusable
+    /// value: an empty asset class, a number beyond
+    /// [`MAX_STORABLE_VALUE`](crate::money::MAX_STORABLE_VALUE), a negative
+    /// purchase price, or a purchase date that cannot be read. Also returns an
+    /// error if the current positions are not valid JSON.
     pub async fn add_position(&self, req: CreatePositionRequest) -> Result<PositionDto> {
-        check_position(
-            Some(&req.asset_class),
-            Some(req.amount),
-            Some(&req.purchases),
-        )?;
+        check_position_values(Some(&req.asset_class), Some(req.amount), &req.purchases)?;
         let position = PortfolioPosition {
             id: Some(crate::position::new_position_id()),
             name: req.name,
@@ -515,6 +525,20 @@ impl AppState {
         Ok(dto)
     }
 
+    /// Change the position at index `id` and return the result.
+    ///
+    /// Fields that are `None` in `req` keep their value. If `purchases` is
+    /// set, it replaces the whole list. Fields in the portfolio file that this
+    /// app does not know are kept.
+    ///
+    /// The change is in memory only. Call [`AppState::save`] to write it to
+    /// the portfolio file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InvalidPositionError`] for the same unusable values as
+    /// [`AppState::add_position`]. Also returns an error if the position does
+    /// not exist or the current positions are not valid JSON.
     pub async fn update_position(
         &self,
         id: usize,
@@ -530,10 +554,10 @@ impl AppState {
         key: &PositionKey,
         req: UpdatePositionRequest,
     ) -> Result<PositionDto> {
-        check_position(
+        check_position_values(
             req.asset_class.as_deref(),
             req.amount,
-            req.purchases.as_deref(),
+            req.purchases.as_deref().unwrap_or_default(),
         )?;
         let dto;
         {
@@ -580,6 +604,15 @@ impl AppState {
         Ok(dto)
     }
 
+    /// Remove the position at index `id`.
+    ///
+    /// The change is in memory only. Call [`AppState::save`] to write it to
+    /// the portfolio file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the position does not exist or the current
+    /// positions are not valid JSON.
     pub async fn delete_position(&self, id: usize) -> Result<()> {
         self.delete_position_by_key(&PositionKey::Index(id)).await
     }
@@ -1048,54 +1081,53 @@ impl PositionKey {
     }
 }
 
-/// Reject values that would be stored as something else (an overflowing
-/// number becomes 0) or that `validate` reports as errors.
-fn check_position(
+/// Reject values of a new or changed position that cannot be used.
+///
+/// A number that is too large would be saved as 0, so it is an error here.
+/// Negative amounts are allowed because a cash account can be overdrawn.
+fn check_position_values(
     asset_class: Option<&str>,
     amount: Option<f64>,
-    purchases: Option<&[CreatePurchaseRequest]>,
-) -> Result<(), InvalidPosition> {
-    let invalid = |message: String| Err(InvalidPosition(message));
-    if asset_class.is_some_and(|c| c.trim().is_empty()) {
+    purchases: &[CreatePurchaseRequest],
+) -> Result<(), InvalidPositionError> {
+    let invalid = |message: String| Err(InvalidPositionError(message));
+    if asset_class.is_some_and(|class| class.trim().is_empty()) {
         return invalid("assetClass must not be empty".to_string());
     }
-    if let Some(amount) = amount.filter(|a| *a < 0.0 || !is_storable(*a)) {
-        return invalid(format!("amount {amount} is negative or out of range"));
+    let purchase_numbers = purchases
+        .iter()
+        .flat_map(|p| [Some(p.quantity), p.price, p.fees]);
+    let mut numbers = purchase_numbers.chain([amount]).flatten();
+    if let Some(number) = numbers.find(|number| !is_storable(*number)) {
+        return invalid(format!("{number} is out of range"));
     }
-    for p in purchases.into_iter().flatten() {
-        let date = p.date.as_deref().filter(|d| !d.trim().is_empty());
-        if let Some(date) = date.filter(|d| parse_purchase_date(d).is_none()) {
+    for purchase in purchases {
+        let date = purchase.date.as_deref().unwrap_or_default();
+        if !date.trim().is_empty() && parse_purchase_date(date).is_none() {
             return invalid(format!("purchase date '{date}' is not YYYY-MM-DD"));
         }
-        // Sells have a negative quantity.
-        if !is_storable(p.quantity) {
-            return invalid(format!("purchase quantity {} is out of range", p.quantity));
-        }
-        if let Some(price) = p.price.filter(|v| *v < 0.0 || !is_storable(*v)) {
-            return invalid(format!(
-                "purchase price {price} is negative or out of range"
-            ));
-        }
-        if let Some(fees) = p.fees.filter(|v| !is_storable(*v)) {
-            return invalid(format!("purchase fees {fees} are out of range"));
+        if purchase.price.is_some_and(|price| price < 0.0) {
+            return invalid("purchase price must not be negative".to_string());
         }
     }
     Ok(())
 }
 
-/// The positions as written and as parsed, in the same order and all with
-/// ids. Edits go into the written form, so fields this app does not know
-/// (notes, broker data) survive.
+/// Parse `json` twice: as raw JSON and as positions, in the same order.
+///
+/// Edits are written to the raw JSON. This keeps fields that the app does not
+/// know, such as notes or broker data.
 fn parse_for_update(json: &str) -> Result<(Vec<Value>, Vec<PortfolioPosition>)> {
     const CONTEXT: &str = "failed to parse current positions for update";
-    let json = with_position_ids(json.to_string());
-    let positions = serde_json::from_str(&json).wrap_err(CONTEXT)?;
-    let raw = serde_json::from_str(&json).wrap_err(CONTEXT)?;
+    let raw = serde_json::from_str(json).wrap_err(CONTEXT)?;
+    let positions = serde_json::from_str(json).wrap_err(CONTEXT)?;
     Ok((raw, positions))
 }
 
-/// Write the fields that differ between `before` and `after` (serialized
-/// positions) into `raw`, the position as written in the file.
+/// Copy the fields that differ between `before` and `after` into `raw`.
+///
+/// `raw` is the position as it is in the file. `before` and `after` are the
+/// serialized position, before and after the edit.
 fn apply_changes(raw: &mut Value, before: &Value, after: &Value) {
     for (key, value) in after.as_object().into_iter().flatten() {
         if before.get(key) == Some(value) {
@@ -1148,16 +1180,18 @@ fn merge_purchases(raw: &[Value], before: &[Value], after: &[Value]) -> Value {
     after.iter().zip(sources).map(merge).collect()
 }
 
-/// `json` with the names `portfolio` fetched for positions that have none,
-/// matched by id and ticker. `None` when there is nothing to add.
-fn with_fetched_names(json: &str, portfolio: &Portfolio) -> Option<String> {
+/// Add the names that were fetched with `portfolio` to the positions in
+/// `json` that have none. Positions are matched by id and ticker.
+/// Text that does not parse stays unchanged.
+fn add_fetched_names(json: &mut String, portfolio: &Portfolio) {
+    let Ok(mut values) = serde_json::from_str::<Vec<Value>>(json) else {
+        return;
+    };
     let names: HashMap<(&str, &str), &str> = portfolio
         .positions
         .iter()
         .filter_map(|p| Some(((p.id()?, p.get_ticker()?), p.get_name_option()?)))
         .collect();
-    let mut values: Vec<Value> = serde_json::from_str(json).ok()?;
-    let mut changed = false;
     for position in values.iter_mut().filter_map(Value::as_object_mut) {
         let field = |key: &str| position.get(key).and_then(Value::as_str);
         if field("Name").is_some() {
@@ -1166,10 +1200,9 @@ fn with_fetched_names(json: &str, portfolio: &Portfolio) -> Option<String> {
         let key = field("Id").zip(field("Ticker"));
         if let Some(name) = key.and_then(|key| names.get(&key)) {
             position.insert("Name".to_string(), Value::from(*name));
-            changed = true;
         }
     }
-    changed.then(|| serde_json::to_string_pretty(&values).ok())?
+    *json = format!("{:#}", Value::Array(values));
 }
 
 /// Give positions without an `Id` one, so `pos_` lookups work before the
@@ -1857,47 +1890,27 @@ mod tests {
         assert!(state.portfolio().await.positions.is_empty());
     }
 
-    #[test]
-    fn test_unusable_position_values_are_rejected() {
-        let purchase = |change: fn(&mut CreatePurchaseRequest)| {
-            let mut p = CreatePurchaseRequest {
-                date: Some("2025-01-02".to_string()),
-                quantity: -1.0,
-                price: Some(0.0),
-                fees: Some(-0.5),
-            };
-            change(&mut p);
-            check_position(None, None, Some(&[p])).map_err(|e| e.0)
-        };
-        assert_eq!(purchase(|_| ()), Ok(()));
-        assert_eq!(purchase(|p| p.date = Some(" ".to_string())), Ok(()));
-        for (result, message) in [
+    #[tokio::test]
+    async fn test_unusable_position_values_are_rejected() {
+        let state = offline_state();
+        for (request, error) in [
+            (r#"{"assetClass": " "}"#, "assetClass must not be empty"),
             (
-                purchase(|p| p.date = Some("soon".to_string())),
+                r#"{"amount": 1e20}"#,
+                "100000000000000000000 is out of range",
+            ),
+            (
+                r#"{"purchases": [{"quantity": 1, "date": "soon"}]}"#,
                 "purchase date 'soon' is not YYYY-MM-DD",
             ),
             (
-                purchase(|p| p.quantity = 1e20),
-                "purchase quantity 100000000000000000000 is out of range",
-            ),
-            (
-                purchase(|p| p.price = Some(-1.0)),
-                "purchase price -1 is negative or out of range",
-            ),
-            (
-                purchase(|p| p.fees = Some(f64::INFINITY)),
-                "purchase fees inf are out of range",
-            ),
-            (
-                check_position(Some(" "), None, None).map_err(|e| e.0),
-                "assetClass must not be empty",
-            ),
-            (
-                check_position(Some("Cash"), Some(-1.0), None).map_err(|e| e.0),
-                "amount -1 is negative or out of range",
+                r#"{"purchases": [{"quantity": 1, "price": -1}]}"#,
+                "purchase price must not be negative",
             ),
         ] {
-            assert_eq!(result.unwrap_err(), message);
+            let request = serde_json::from_str(request).unwrap();
+            let err = state.update_position(0, request).await.unwrap_err();
+            assert_eq!(err.to_string(), format!("invalid position: {error}"));
         }
     }
 
@@ -2000,16 +2013,22 @@ mod tests {
         // The edit lands after the refresh read the positions...
         state.delete_position(0).await.unwrap();
         // ...and before its result comes back.
-        state.cache_portfolio(&valued_before, &before, "EUR").await;
+        state
+            .cache_portfolio_if_current(&valued_before, &before, "EUR")
+            .await;
         assert!(state.portfolio_cache.read().await.is_none());
         assert_eq!(state.get_positions().await.len(), 1);
 
         // Same for a base currency changed in the meantime.
         let now = state.positions_json.read().await.clone();
         state.set_currency("USD".to_string()).await;
-        state.cache_portfolio(&valued_before, &now, "EUR").await;
+        state
+            .cache_portfolio_if_current(&valued_before, &now, "EUR")
+            .await;
         assert!(state.portfolio_cache.read().await.is_none());
-        state.cache_portfolio(&valued_before, &now, "USD").await;
+        state
+            .cache_portfolio_if_current(&valued_before, &now, "USD")
+            .await;
         assert!(state.portfolio_cache.read().await.is_some());
     }
 
@@ -2058,7 +2077,10 @@ mod tests {
         let saved: Vec<Value> = serde_json::from_str(&state.positions_json.read().await).unwrap();
         let names: Vec<Option<&str>> = saved.iter().map(|p| p["Name"].as_str()).collect();
         assert_eq!(names, vec![Some("Fund A"), Some("Mine"), None]);
-        assert_eq!(with_fetched_names("not json", &Portfolio::new()), None);
+
+        let mut broken = "not json".to_string();
+        add_fetched_names(&mut broken, &Portfolio::new());
+        assert_eq!(broken, "not json");
     }
 
     #[tokio::test]

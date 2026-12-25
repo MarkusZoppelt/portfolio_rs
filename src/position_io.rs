@@ -14,9 +14,14 @@ use yahoo_finance_api as yahoo;
 
 use crate::services::quotes::{DailyBar, Quote, QuoteError};
 
-/// The process-wide client. Building one loads the TLS roots (milliseconds),
-/// and a shared one keeps its connections open between requests.
-pub(crate) fn connector() -> Result<&'static yahoo::YahooConnector, yahoo::YahooError> {
+/// Return the Yahoo client that the whole process shares.
+///
+/// Creating a client takes a few milliseconds because it loads the TLS
+/// certificates. Sharing one also keeps connections open between requests.
+///
+/// The connections belong to the Tokio runtime that opened them. Use a single
+/// runtime for all quote requests, as the `portfolio_rs` binary does.
+pub(crate) fn yahoo_connector() -> Result<&'static yahoo::YahooConnector, yahoo::YahooError> {
     static CONNECTOR: OnceLock<yahoo::YahooConnector> = OnceLock::new();
     if let Some(connector) = CONNECTOR.get() {
         return Ok(connector);
@@ -33,21 +38,29 @@ fn provider_error(e: yahoo::YahooError) -> QuoteError {
 
 /// Latest quote, falling back to the last good response.
 pub(crate) async fn yahoo_latest(symbol: &str) -> Result<Quote, QuoteError> {
-    let connector = connector().map_err(provider_error)?;
+    let connector = yahoo_connector().map_err(provider_error)?;
     super::latest_from(symbol, connector.get_latest_quotes(symbol, "1d").await)
 }
 
 /// Previous close from the last 7 days, falling back to the last good one.
 pub(crate) async fn yahoo_previous_close(symbol: &str) -> Result<f64, QuoteError> {
-    let connector = connector().map_err(provider_error)?;
+    let connector = yahoo_connector().map_err(provider_error)?;
     let end = OffsetDateTime::now_utc();
     let start = end - time::Duration::days(7);
     let fetched = connector.get_quote_history(symbol, start, end).await;
     super::previous_close_from(symbol, fetched, Utc::now())
 }
 
-/// Daily history between two instants: remembered when the range is settled,
-/// and otherwise falling back to the last good response.
+/// Return the daily prices of `ticker` between `from` and `to`.
+///
+/// If the range ended more than a day ago, its prices are final, and a response
+/// that contains prices is reused for a day. In all other cases, every call
+/// sends a request, and an earlier response is only used if that request fails.
+///
+/// # Errors
+///
+/// Returns the Yahoo error if the request fails and no earlier response for
+/// the same ticker and range is cached.
 pub async fn get_historic_price(
     ticker: &str,
     from: DateTime<Utc>,
@@ -57,7 +70,7 @@ pub async fn get_historic_price(
     if let Some(history) = super::settled_history(ticker, from, to, now) {
         return Ok(history);
     }
-    let connector = connector()?;
+    let connector = yahoo_connector()?;
     let (start, end) = super::offset_range(from, to);
     let fetched = connector.get_quote_history(ticker, start, end).await;
     super::history_from(ticker, from, to, now, fetched)
@@ -74,7 +87,7 @@ pub(crate) async fn yahoo_daily_bars(
 
 /// Short name of a ticker, falling back to the last good one.
 pub(crate) async fn yahoo_name(symbol: &str) -> Option<String> {
-    let connector = connector().ok()?;
+    let connector = yahoo_connector().ok()?;
     super::name_from(symbol, connector.search_ticker(symbol).await)
 }
 

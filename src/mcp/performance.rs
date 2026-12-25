@@ -64,12 +64,14 @@ fn tx_flow(tx: &Transaction, fx: Option<f64>) -> Option<f64> {
     Some(flow_sign(tx) * amount)
 }
 
-/// Transactions by position id, each list in ledger order. A period looks up
-/// every position on every snapshot day, too often to scan the whole ledger.
-pub struct TxIndex<'a>(HashMap<&'a str, Vec<&'a Transaction>>);
+/// The transactions of each position, in ledger order.
+///
+/// A performance report looks up every position for every snapshot. The index
+/// avoids going through the whole ledger each time.
+pub(super) struct TransactionIndex<'a>(HashMap<&'a str, Vec<&'a Transaction>>);
 
-impl<'a> TxIndex<'a> {
-    pub fn new(txs: &'a [Transaction]) -> Self {
+impl<'a> TransactionIndex<'a> {
+    pub(super) fn new(txs: &'a [Transaction]) -> Self {
         let mut index: HashMap<&str, Vec<&Transaction>> = HashMap::new();
         for tx in txs {
             index.entry(&tx.position_id).or_default().push(tx);
@@ -77,21 +79,25 @@ impl<'a> TxIndex<'a> {
         Self(index)
     }
 
-    fn of(&self, id: &str) -> &[&'a Transaction] {
+    fn for_position(&self, id: &str) -> &[&'a Transaction] {
         self.0.get(id).map_or(&[], Vec::as_slice)
     }
 
-    /// Transactions of `id` dated in `(after, upto]`.
-    fn between(&self, id: &str, after: &str, upto: &str) -> Vec<&'a Transaction> {
-        let txs = self.of(id).iter().copied();
+    /// Transactions of position `id` that are dated after `after`, up to and
+    /// including `upto`.
+    fn for_position_between(&self, id: &str, after: &str, upto: &str) -> Vec<&'a Transaction> {
+        let txs = self.for_position(id).iter().copied();
         txs.filter(|t| in_interval(t, after, upto)).collect()
     }
 
-    /// Net flows of position `id` dated on or before `date` (the snapshot's own
-    /// record of the purchase list, Finance B8). `None` when an amount is unknown.
-    pub fn ledger_to_date(&self, id: &str, date: &str, fx: Option<f64>) -> Option<f64> {
+    /// Net amount that went into position `id` up to and including `date`.
+    ///
+    /// Each snapshot stores this value as `ledgerBase`, which later shows
+    /// whether the purchases were edited (Finance B8). Returns `None` when an
+    /// amount is unknown.
+    pub(super) fn ledger_to_date(&self, id: &str, date: &str, fx: Option<f64>) -> Option<f64> {
         let mut sum = 0.0;
-        for tx in self.of(id) {
+        for tx in self.for_position(id) {
             if tx.date.as_deref().is_some_and(|d| d <= date) {
                 sum += tx_flow(tx, fx)?;
             }
@@ -100,12 +106,13 @@ impl<'a> TxIndex<'a> {
     }
 }
 
-/// The start and end entry of every position in either snapshot, by id.
-type Pairs<'a> = BTreeMap<&'a str, (Option<&'a SnapshotPosition>, Option<&'a SnapshotPosition>)>;
+/// Positions of two snapshots by id, each with its start and end entry.
+type PositionPairs<'a> =
+    BTreeMap<&'a str, (Option<&'a SnapshotPosition>, Option<&'a SnapshotPosition>)>;
 
-fn pairs<'a>(start: &'a Snapshot, end: &'a Snapshot) -> Pairs<'a> {
-    let mut out = Pairs::new();
-    // The first entry counts, should a snapshot list an id twice.
+fn pair_positions<'a>(start: &'a Snapshot, end: &'a Snapshot) -> PositionPairs<'a> {
+    let mut out = PositionPairs::new();
+    // If a snapshot contains an id twice, use the first entry.
     for p in &start.positions {
         out.entry(&p.position_id).or_default().0.get_or_insert(p);
     }
@@ -119,7 +126,7 @@ fn pairs<'a>(start: &'a Snapshot, end: &'a Snapshot) -> Pairs<'a> {
 /// what today's purchase list gives for that date (an edited or rewritten
 /// ledger, Finance B8 S4/S6). Snapshots without the field are not checked.
 pub fn ledger_mismatches(points: &[&Snapshot], txs: &[Transaction]) -> Vec<(String, String)> {
-    let txs = TxIndex::new(txs);
+    let txs = TransactionIndex::new(txs);
     let mut out = Vec::new();
     for snap in points {
         for p in &snap.positions {
@@ -148,18 +155,18 @@ pub fn position_effects(
     end: &Snapshot,
     txs: &[Transaction],
 ) -> Option<BTreeMap<String, (String, Effects)>> {
-    indexed_effects(start, end, &TxIndex::new(txs))
+    position_effects_indexed(start, end, &TransactionIndex::new(txs))
 }
 
-/// [`position_effects`] with the transactions already indexed.
-fn indexed_effects(
+/// [`position_effects`] for callers that already have an index.
+fn position_effects_indexed(
     start: &Snapshot,
     end: &Snapshot,
-    txs: &TxIndex,
+    txs: &TransactionIndex,
 ) -> Option<BTreeMap<String, (String, Effects)>> {
     let mut out: BTreeMap<String, (String, Effects)> = BTreeMap::new();
     let mut cash_ids: Vec<String> = Vec::new();
-    for (id, (s, e)) in pairs(start, end) {
+    for (id, (s, e)) in pair_positions(start, end) {
         let sv = match s {
             Some(p) => p.value_base?,
             None => 0.0,
@@ -170,7 +177,7 @@ fn indexed_effects(
         };
         let any = e.or(s)?;
         let fx = e.and_then(|p| p.fx_rate).or(s.and_then(|p| p.fx_rate));
-        let interval = txs.between(id, &start.date, &end.date);
+        let interval = txs.for_position_between(id, &start.date, &end.date);
         let mut eff = Effects {
             start_value: sv,
             end_value: ev,
@@ -207,10 +214,17 @@ fn indexed_effects(
 /// Dated non-synthesized cash deposits (+) and withdrawals (−) in
 /// `(after, upto]`. `None` when there is no such transaction (a missing
 /// `amount_base` is skipped, but the transaction still counts as present).
-fn dated_cash_deposits(txs: &TxIndex, cash_ids: &[String], after: &str, upto: &str) -> Option<f64> {
+fn dated_cash_deposits(
+    txs: &TransactionIndex,
+    cash_ids: &[String],
+    after: &str,
+    upto: &str,
+) -> Option<f64> {
     let mut sum = 0.0;
     let mut any = false;
-    let dated = cash_ids.iter().flat_map(|id| txs.between(id, after, upto));
+    let dated = cash_ids
+        .iter()
+        .flat_map(|id| txs.for_position_between(id, after, upto));
     let is_transfer = |tx: &&Transaction| {
         !tx.synthesized && matches!(tx.tx_type, TxType::Deposit | TxType::Withdrawal)
     };
@@ -378,10 +392,10 @@ pub fn split_stepwise(
     if points.len() <= 2 {
         return;
     }
-    let txs = TxIndex::new(txs);
+    let txs = TransactionIndex::new(txs);
     let mut sums: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
     for w in points.windows(2) {
-        let Some(step) = indexed_effects(&w[0], &w[1], &txs) else {
+        let Some(step) = position_effects_indexed(&w[0], &w[1], &txs) else {
             return;
         };
         for (id, (_, e)) in step {
@@ -473,11 +487,11 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
     let daily = points
         .windows(2)
         .all(|w| days(&w[0].date, &w[1].date) == Some(1));
-    let txs = TxIndex::new(txs);
+    let txs = TransactionIndex::new(txs);
     let mut intervals = Vec::new();
     let mut per_position = Vec::new();
     for w in points.windows(2) {
-        match indexed_effects(&w[0], &w[1], &txs) {
+        match position_effects_indexed(&w[0], &w[1], &txs) {
             Some(e) => {
                 intervals.push((w[1].date.clone(), total(&e)));
                 per_position.push(e);
@@ -514,11 +528,13 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
         for (i, (date, e)) in intervals.iter().enumerate() {
             flows += e.net_contributions;
             let (w0, w1) = (&points[i], &points[i + 1]);
-            // Same ids in the same order as the effects of this step.
-            for ((id, (s, en)), (_, pe)) in pairs(w0, w1).into_iter().zip(per_position[i].values())
+            // Both sides are sorted by id and contain the same positions.
+            for ((id, (s, en)), (_, pe)) in pair_positions(w0, w1)
+                .into_iter()
+                .zip(per_position[i].values())
             {
                 let is_cash = en.or(s).is_some_and(|p| p.kind == "cash");
-                let dated = txs.between(id, &w0.date, &w1.date);
+                let dated = txs.for_position_between(id, &w0.date, &w1.date);
                 if is_cash || dated.is_empty() {
                     weighted += pe.net_contributions * weight(date);
                     continue;
@@ -1037,7 +1053,12 @@ mod tests {
         let ids = ["c".to_string()];
         let unknown = [cash("2026-01-02", TxType::Deposit, None)];
         assert_eq!(
-            dated_cash_deposits(&TxIndex::new(&unknown), &ids, "2026-01-01", "2026-01-10"),
+            dated_cash_deposits(
+                &TransactionIndex::new(&unknown),
+                &ids,
+                "2026-01-01",
+                "2026-01-10"
+            ),
             Some(0.0)
         );
         let mixed = [
@@ -1046,11 +1067,21 @@ mod tests {
             cash("2026-01-04", TxType::Withdrawal, Some(10.0)),
         ];
         assert_eq!(
-            dated_cash_deposits(&TxIndex::new(&mixed), &ids, "2026-01-01", "2026-01-10"),
+            dated_cash_deposits(
+                &TransactionIndex::new(&mixed),
+                &ids,
+                "2026-01-01",
+                "2026-01-10"
+            ),
             Some(30.0)
         );
         assert_eq!(
-            dated_cash_deposits(&TxIndex::new(&mixed), &ids, "2026-01-10", "2026-01-20"),
+            dated_cash_deposits(
+                &TransactionIndex::new(&mixed),
+                &ids,
+                "2026-01-10",
+                "2026-01-20"
+            ),
             None
         );
     }

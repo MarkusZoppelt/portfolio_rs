@@ -10,7 +10,7 @@ use eyre::{bail, Result};
 use futures::future::join_all;
 use piechart::{Chart, Color};
 
-use crate::money::{dec, div, percent_change, percent_of, sum, to_f64, Decimal};
+use crate::money::{dec, div, percent_change, percent_of, saturating_sum, to_f64, Decimal};
 use crate::policy::is_same_asset_class;
 use crate::position::{PortfolioPosition, PriceStatus};
 use crate::services::quotes::{AnyProvider, QuoteError, QuoteProvider};
@@ -54,7 +54,7 @@ impl Portfolio {
 
     /// [`Self::get_total_value`] as a [`Decimal`].
     pub fn total_value_dec(&self) -> Decimal {
-        sum(self.positions.iter().map(PortfolioPosition::balance_dec))
+        saturating_sum(self.positions.iter().map(PortfolioPosition::balance_dec))
     }
 
     /// Positions that count towards market (period) returns: ticker holdings
@@ -67,9 +67,10 @@ impl Portfolio {
 
     /// Current base-currency value of [`Self::market_priced_securities`].
     pub fn current_securities_value(&self) -> f64 {
-        to_f64(sum(self
-            .market_priced_securities()
-            .map(PortfolioPosition::balance_dec)))
+        to_f64(saturating_sum(
+            self.market_priced_securities()
+                .map(PortfolioPosition::balance_dec),
+        ))
     }
 
     /// `(invested, unrealized PnL)` from [`PortfolioPosition::total_invested`]
@@ -198,15 +199,20 @@ impl Portfolio {
             .collect()
     }
 
-    /// Percent of the total per asset class. Spellings that differ only in
-    /// case are one class, under the first spelling used.
+    /// Returns the share of each asset class in the total value, in percent.
+    ///
+    /// Upper and lower case do not matter. If a portfolio contains both
+    /// `Stocks` and `stocks`, the result has one entry, named like the first
+    /// of them in the portfolio. Positions without a market price are left
+    /// out. The map is empty if the total value is zero.
     pub fn get_allocation(&self) -> HashMap<String, f64> {
         let total_value = self.total_value_dec();
         if total_value.is_zero() {
             return HashMap::new();
         }
 
-        // Sum balances per class first, then take one percentage per class.
+        // Sum the balances first, then compute one percentage per class. The
+        // key is the lowercase name, the value holds the name to report.
         let mut balances: HashMap<String, (String, Decimal)> = HashMap::new();
         for position in &self.positions {
             if !position.has_market_price() {
@@ -526,9 +532,10 @@ impl Portfolio {
     }
 }
 
-/// Percent of `asset_class` in `allocation` (see
-/// [`Portfolio::get_allocation`]) in any case, 0 when it is not held.
-pub fn class_percent(allocation: &HashMap<String, f64>, asset_class: &str) -> f64 {
+/// Look up the share of `asset_class` in the result of
+/// [`Portfolio::get_allocation`], ignoring case. A class that is not in the
+/// portfolio has a share of 0.
+pub(crate) fn asset_class_percent(allocation: &HashMap<String, f64>, asset_class: &str) -> f64 {
     allocation
         .iter()
         .find(|(class, _)| is_same_asset_class(class, asset_class))
@@ -827,8 +834,8 @@ mod tests {
         let allocation = portfolio.get_allocation();
         assert_eq!(allocation.len(), 2);
         assert_eq!(allocation["Öl"], 80.0);
-        assert_eq!(class_percent(&allocation, "ÖL"), 80.0);
-        assert_eq!(class_percent(&allocation, "Gold"), 0.0);
+        assert_eq!(asset_class_percent(&allocation, "ÖL"), 80.0);
+        assert_eq!(asset_class_percent(&allocation, "Gold"), 0.0);
     }
 
     #[test]

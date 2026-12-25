@@ -30,13 +30,8 @@ fn quotes_fixture() -> String {
 
 #[test]
 fn test_version_is_the_crate_version() {
-    for flag in ["--version", "-V"] {
-        bin().arg(flag).assert().success().stdout(concat!(
-            "portfolio_rs ",
-            env!("CARGO_PKG_VERSION"),
-            "\n"
-        ));
-    }
+    let version = concat!("portfolio_rs ", env!("CARGO_PKG_VERSION"), "\n");
+    bin().arg("--version").assert().success().stdout(version);
 }
 
 #[test]

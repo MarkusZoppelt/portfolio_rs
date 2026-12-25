@@ -173,8 +173,8 @@ pub(crate) async fn bars_close_before(
     symbol: &str,
     date: DateTime<Utc>,
 ) -> Result<f64, QuoteError> {
-    // From midnight, so that the range is the same all day (see the cache in
-    // `position.rs`).
+    // Start at midnight. Every lookup on the same day then asks for the same
+    // range, and `get_historic_price` can answer it from its cache.
     let date = date.date_naive().and_time(chrono::NaiveTime::MIN).and_utc();
     let bars = source
         .daily_bars(

@@ -57,4 +57,8 @@ portfolio_rs --disable asset_class,amount example_data.json
 - Select any position with `j`/`k` and press `e` to edit
 - Real-time balance preview and input validation
 - Changes are saved automatically to your data file
+- Type the date of a purchase as digits only. The form adds the dashes, so
+  `20250301` becomes `2025-03-01`
+- If the date, quantity or price is not valid, the form stays open and shows
+  the reason. Your file is not changed
 - Supports decimal precision for crypto and fractional shares

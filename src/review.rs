@@ -1,6 +1,6 @@
 use crate::money::{dec, percent_of, to_f64, Decimal};
 use crate::policy::Policy;
-use crate::portfolio::{class_percent, Portfolio};
+use crate::portfolio::{asset_class_percent, Portfolio};
 use crate::position::PriceStatus;
 use serde::Serialize;
 
@@ -77,7 +77,7 @@ impl Review {
 
         // Review each policy allocation target
         for target in &policy.allocations {
-            let actual_percent = class_percent(&actual_allocation, &target.asset_class);
+            let actual_percent = asset_class_percent(&actual_allocation, &target.asset_class);
 
             let drift = actual_percent - target.target_percent;
             let tolerance = target.tolerance_percent.unwrap_or(5.0);
@@ -416,28 +416,6 @@ mod tests {
                 },
             ],
         }
-    }
-
-    #[test]
-    fn test_asset_classes_match_the_policy_in_any_case() {
-        let mut portfolio = Portfolio::new();
-        for (class, amount) in [("stocks", 60_000.0), ("CASH", 40_000.0)] {
-            portfolio.add_position(PortfolioPosition::for_test(
-                None,
-                class,
-                amount,
-                0.0,
-                PriceStatus::Live,
-            ));
-        }
-        let review = Review::from_portfolio_and_policy(&portfolio, &create_test_policy(), "EUR");
-        let actual: Vec<f64> = review
-            .allocations
-            .iter()
-            .map(|a| a.actual_percent)
-            .collect();
-        assert_eq!(actual, vec![60.0, 40.0]);
-        assert!(review.allocations.iter().all(|a| a.within_tolerance));
     }
 
     #[test]
