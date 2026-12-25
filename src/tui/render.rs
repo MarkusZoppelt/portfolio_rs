@@ -59,7 +59,7 @@ pub(super) fn ui(f: &mut Frame, app: &App) {
             AppMode::EditPurchase => {
                 render_purchase_form(f, content_area, app, "Edit", Color::Cyan)
             }
-            AppMode::Normal | AppMode::Edit => render_balances(f, content_area, app),
+            AppMode::Normal => render_balances(f, content_area, app),
         },
     }
 
@@ -746,7 +746,6 @@ fn render_balances(f: &mut Frame, area: Rect, app: &App) {
         AppMode::Normal => {
             "Navigation: j/k (select) | e (edit) | h/l (tabs) | r (refresh) | q (quit)"
         }
-        AppMode::Edit => "Edit Mode: Enter (save) | Esc (cancel)",
         AppMode::PurchaseList => "Purchase List: j/k (select) | Enter/a (add) | Esc (back)",
         AppMode::AddPurchase => "Add Purchase: Tab (next field) | Enter (save) | Esc (cancel)",
         AppMode::EditPurchase => "Edit Purchase: Tab (next field) | Enter (save) | Esc (cancel)",
@@ -766,11 +765,6 @@ fn render_balances(f: &mut Frame, area: Rect, app: &App) {
         .style(Style::default().fg(Color::White));
 
     f.render_widget(table, area);
-
-    // Render edit dialog if in edit mode
-    if app.mode == AppMode::Edit {
-        render_edit_dialog(f, app);
-    }
 }
 
 fn render_loading(f: &mut Frame, area: Rect) {
@@ -780,136 +774,6 @@ fn render_loading(f: &mut Frame, area: Rect) {
         .alignment(Alignment::Center);
 
     f.render_widget(loading_text, area);
-}
-
-/// Returns the preview for the amount editor and its style.
-fn amount_preview(app: &App, position: &PortfolioPosition) -> (String, Style) {
-    let message = |text: &str, color: Color| (text.to_string(), Style::default().fg(color));
-    if app.edit_input.is_empty() {
-        return message("Enter amount...", Color::Gray);
-    }
-    let input = app.edit_input.trim();
-    match app.edit_input.parse::<f64>() {
-        Ok(new_amount) if new_amount < 0.0 => message("Amount cannot be negative", Color::Red),
-        Ok(new_amount) => {
-            let new_balance = if position.ticker().is_some() {
-                // For positions with tickers, calculate balance using last spot price
-                new_amount * (position.balance() / position.amount())
-            } else {
-                // For cash positions, amount equals balance
-                new_amount
-            };
-            let preview = format!(
-                "New Balance: {}",
-                format_currency(new_balance, &app.currency)
-            );
-            (preview, Style::default().fg(Color::Green))
-        }
-        // Just a dot, waiting for digits
-        Err(_) if input == "." => message("Enter digits...", Color::Yellow),
-        // A valid intermediate state like "1." or "123."
-        Err(_)
-            if input
-                .strip_suffix('.')
-                .is_some_and(|n| n.parse::<f64>().is_ok()) =>
-        {
-            message("Enter decimal places...", Color::Yellow)
-        }
-        Err(_) => message("Invalid number format", Color::Red),
-    }
-}
-
-fn render_edit_dialog(f: &mut Frame, app: &App) {
-    let popup_area = centered_rect(60, 40, f.area());
-    f.render_widget(Clear, popup_area);
-
-    let Some(position) = app.selected_portfolio_position() else {
-        return;
-    };
-
-    let popup_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3), // Title section
-            Constraint::Length(4), // Current value section
-            Constraint::Length(4), // Input section
-            Constraint::Length(3), // Instructions
-        ])
-        .margin(1)
-        .split(popup_area);
-
-    let main_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .title(" Edit Position Amount ")
-        .title_alignment(Alignment::Center)
-        .style(Style::default().bg(Color::Black));
-    f.render_widget(main_block, popup_area);
-
-    let position_info = format!(
-        "Position: {} ({})",
-        position.display_name(),
-        position.asset_class()
-    );
-    let info_paragraph = Paragraph::new(position_info)
-        .style(
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .alignment(Alignment::Center);
-    f.render_widget(info_paragraph, popup_layout[0]);
-
-    let current_text = format!(
-        "Current Amount: {}\nCurrent Balance: {}",
-        format_amount(position.amount()),
-        format_currency(position.balance(), &app.currency)
-    );
-    let current_paragraph = Paragraph::new(current_text)
-        .style(Style::default().fg(Color::Gray))
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Gray))
-                .title(" Current "),
-        );
-    f.render_widget(current_paragraph, popup_layout[1]);
-
-    // Input with a blinking cursor
-    let cursor = if app.flash_state { "█" } else { "▌" };
-    let (preview_text, preview_style) = amount_preview(app, position);
-
-    let input_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(0)])
-        .split(popup_layout[2]);
-
-    let input_field = Paragraph::new(format!("{}{cursor}", app.edit_input))
-        .style(
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        )
-        .alignment(Alignment::Center)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" New Amount "),
-        );
-    f.render_widget(input_field, input_chunks[0]);
-
-    let preview_paragraph = Paragraph::new(preview_text)
-        .style(preview_style)
-        .alignment(Alignment::Center);
-    f.render_widget(preview_paragraph, input_chunks[1]);
-
-    let instructions = "Enter: Save Changes | Esc: Cancel | Type numbers and decimal point";
-    let instructions_paragraph = Paragraph::new(instructions)
-        .style(Style::default().fg(Color::Cyan))
-        .alignment(Alignment::Center);
-    f.render_widget(instructions_paragraph, popup_layout[3]);
 }
 
 fn render_error_popup(f: &mut Frame, error: &str) {
@@ -1239,79 +1103,6 @@ mod tests {
                 .unwrap();
             assert_shows(&buffer_text(&terminal), &[title]);
         }
-    }
-
-    #[tokio::test]
-    async fn legacy_amount_editor_dialog() {
-        let mut app = app_with(POSITIONS).await;
-        app.current_tab = Tab::Balances;
-        app.mode = AppMode::Edit;
-        app.edit_input = "3".into();
-        let screen = render(&app, W, H);
-        assert_shows(
-            &screen,
-            &[
-                "Edit Mode: Enter (save) | Esc (cancel)",
-                " Edit Position Amount ",
-                "Position: Stocks (Stocks)",
-                "Current Amount: 2",
-                "Current Balance: $1,000.00",
-                "3▌",
-                "New Balance: $1,500.00",
-                "Enter: Save Changes | Esc: Cancel",
-            ],
-        );
-        app.flash_state = true;
-        assert_shows(&render(&app, W, H), &["3█"]);
-
-        // The selection is gone (the file shrank): no dialog.
-        app.selected_position = 10;
-        assert_hides(&render(&app, W, H), &["Edit Position Amount"]);
-    }
-
-    #[tokio::test]
-    async fn amount_preview_guides_the_input() {
-        let mut app = app_with(POSITIONS).await;
-        let stocks = app.portfolio.as_ref().unwrap().positions[0].clone();
-        let cash = app.portfolio.as_ref().unwrap().positions[1].clone();
-        assert_eq!(cash.display_name(), "Cash");
-        let mut preview = |input: &str, position: &PortfolioPosition| {
-            app.edit_input = input.into();
-            let (text, style) = amount_preview(&app, position);
-            (text, style.fg.unwrap())
-        };
-        assert_eq!(
-            preview("", &stocks),
-            ("Enter amount...".into(), Color::Gray)
-        );
-        assert_eq!(
-            preview("-1", &stocks),
-            ("Amount cannot be negative".into(), Color::Red)
-        );
-        assert_eq!(
-            preview("1", &stocks),
-            ("New Balance: $500.00".into(), Color::Green)
-        );
-        assert_eq!(
-            preview("5", &cash),
-            ("New Balance: $5.00".into(), Color::Green)
-        );
-        assert_eq!(
-            preview(".", &cash),
-            ("Enter digits...".into(), Color::Yellow)
-        );
-        assert_eq!(
-            preview("1..", &cash),
-            ("Enter decimal places...".into(), Color::Yellow)
-        );
-        assert_eq!(
-            preview("a.", &cash),
-            ("Invalid number format".into(), Color::Red)
-        );
-        assert_eq!(
-            preview("abc", &cash),
-            ("Invalid number format".into(), Color::Red)
-        );
     }
 
     const PURCHASES: &str = r#"[{"Name": "Mystery", "Ticker": "ZZZ", "AssetClass": "Stocks", "Amount": 3,
