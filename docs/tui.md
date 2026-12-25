@@ -61,4 +61,8 @@ portfolio_rs --disable asset_class,amount example_data.json
   `20250301` becomes `2025-03-01`
 - If the date, quantity or price is not valid, the form stays open and shows
   the reason. Your file is not changed
+- Prices stop updating while you view or edit purchases, so the list keeps its
+  order. They update again when you close the list
+- If another program changed the same purchase in the meantime, nothing is saved
+  and the program asks you to try again
 - Supports decimal precision for crypto and fractional shares

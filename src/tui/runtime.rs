@@ -170,11 +170,12 @@ pub(super) async fn run_app<B: Backend, L: LiveData>(
     mut next_event: impl FnMut() -> io::Result<Option<Event>>,
 ) -> Result<()> {
     loop {
-        terminal.draw(|f| ui(f, app)).map_err(draw_error)?;
-
-        // Check for updates from the background tasks (non-blocking)
+        // Check for updates from the background tasks (non-blocking). Do this
+        // before drawing, so that a key acts on the rows the user sees.
         app.try_receive_portfolio_update();
         app.try_receive_historic_update();
+
+        terminal.draw(|f| ui(f, app)).map_err(draw_error)?;
 
         if let Some(Event::Key(key)) = next_event()? {
             if handle_key(app, key) == Action::Reload {

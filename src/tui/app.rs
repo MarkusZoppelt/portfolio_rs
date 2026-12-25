@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use eyre::{bail, eyre, Result, WrapErr};
 use ratatui::style::Color;
+use serde::Deserialize;
 use serde_json::{json, Map, Number, Value};
 use tokio::sync::mpsc;
 
@@ -98,6 +99,11 @@ impl App {
         else {
             return false;
         };
+        // The purchase list and form refer to positions by row. An update may
+        // reorder the rows, so skip it until the user is done.
+        if self.mode != AppMode::Normal {
+            return false;
+        }
         // Portfolio is already sorted by the background task
         self.apply_refresh(portfolio, network_status);
         true
@@ -229,7 +235,7 @@ impl App {
     }
 
     pub fn enter_edit_purchase_mode(&mut self) {
-        let Some((original_index, purchase)) = self.selected_purchase_entry() else {
+        let Some((_, purchase)) = self.selected_purchase_entry() else {
             return;
         };
         // The file may use another date format. The form uses YYYY-MM-DD.
@@ -237,9 +243,9 @@ impl App {
         let date =
             parse_purchase_date(&date).map_or(date, |parsed| parsed.format("%Y-%m-%d").to_string());
         let quantity = to_f64(purchase.quantity).to_string();
-        // Only prefill the price when the original JSON has one, so an
-        // automatic price is not saved by accident.
-        let price = self.price_in_file(original_index);
+        // Only prefill a price from the file, so an estimated one is not saved
+        // by accident.
+        let price = purchase.price.map(to_f64);
 
         self.mode = AppMode::EditPurchase;
         self.edit_field = EditField::Date;
@@ -263,21 +269,6 @@ impl App {
         purchases_newest_first(purchases)
             .get(self.selected_purchase.checked_sub(1)?)
             .copied()
-    }
-
-    /// The recorded `Price` of the selected position's purchase at `index`
-    /// in the portfolio file.
-    fn price_in_file(&self, index: usize) -> Option<f64> {
-        let data: Vec<Value> = serde_json::from_str(&self.positions_str).ok()?;
-        let position = self.selected_portfolio_position()?;
-        data.iter()
-            .filter_map(Value::as_object)
-            .find(|obj| json_matches_position(obj, position))?
-            .get("Purchases")?
-            .as_array()?
-            .get(index)?
-            .get("Price")?
-            .as_f64()
     }
 
     pub fn next_edit_field(&mut self) {
@@ -404,21 +395,27 @@ impl App {
             bail!("Invalid sorted position index: {sorted_position_index}");
         };
 
-        // Parse the original file to preserve all data
-        let mut original_data: Vec<Value> = serde_json::from_str(&self.positions_str)
-            .wrap_err("failed to parse original portfolio data")?;
+        // Start from the current file, which another program may have changed.
+        let file = std::fs::read_to_string(&self.data_file_path)
+            .wrap_err_with(|| format!("failed to read file: {}", self.data_file_path))?;
+        let mut original_data: Vec<Value> =
+            serde_json::from_str(&file).wrap_err("failed to parse original portfolio data")?;
 
         // Find and update the position in original data by matching identifiers
-        let Some(position_json) = original_data.iter_mut().find_map(|value| {
-            value
-                .as_object_mut()
-                .filter(|obj| json_matches_position(obj, selected_position))
-        }) else {
-            bail!(
-                "Could not find position '{}' in original data",
-                selected_position.get_name()
-            );
+        let level = |obj: &Map<String, Value>| match_position(obj, selected_position);
+        let objects = original_data.iter().filter_map(Value::as_object);
+        let best = objects.filter_map(level).max();
+        let mut matches = original_data
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .filter(|obj| best.is_some() && level(obj) == best);
+        let name = selected_position.get_name();
+        let Some(position_json) = matches.next() else {
+            bail!("Could not find position '{name}' in original data");
         };
+        if matches.next().is_some() {
+            bail!("Several positions match '{name}'. Give each one its own \"Id\" in the file");
+        }
         updater(position_json)?;
 
         // Give legacy positions stable ids on first write.
@@ -460,7 +457,9 @@ impl App {
         quantity: f64,
         price: f64,
     ) -> Result<()> {
-        let original_index = self.selected_purchase_entry().map(|(index, _)| index);
+        let Some((index, selected)) = self.selected_purchase_entry() else {
+            bail!("No purchase selected");
+        };
         self.find_and_update_position_by_identifier(self.selected_position, |position_obj| {
             let purchases = position_obj
                 .get_mut("Purchases")
@@ -468,12 +467,14 @@ impl App {
                 .as_array_mut()
                 .ok_or_else(|| eyre!("Purchases field is not an array"))?;
 
-            let Some(purchase) = original_index.and_then(|index| purchases.get_mut(index)) else {
-                bail!("Could not find purchase to edit");
+            // The file may have changed since the form was opened.
+            let Some(purchase) = purchases
+                .get_mut(index)
+                .filter(|purchase| is_recorded_as(purchase, selected))
+                .and_then(Value::as_object_mut)
+            else {
+                bail!("The purchase was changed in the file. Please try again");
             };
-            let purchase = purchase
-                .as_object_mut()
-                .ok_or_else(|| eyre!("Invalid purchase data - not an object"))?;
             purchase.insert("Date".to_string(), json!(date));
             purchase.insert("Quantity".to_string(), json_number(quantity));
             set_purchase_price(purchase, price);
@@ -493,6 +494,18 @@ pub(super) fn purchases_newest_first(purchases: &[Purchase]) -> Vec<(usize, &Pur
         date_b.cmp(date_a)
     });
     list
+}
+
+/// Whether `json` from the portfolio file is `purchase`. The estimated price is
+/// not part of the file and is ignored.
+fn is_recorded_as(json: &Value, purchase: &Purchase) -> bool {
+    Purchase::deserialize(json).is_ok_and(|recorded| {
+        recorded
+            == Purchase {
+                estimated_price: None,
+                ..purchase.clone()
+            }
+    })
 }
 
 /// `value` as a JSON number, 0.0 when it is not finite.
@@ -523,34 +536,44 @@ fn update_amount_from_purchases(position: &mut Map<String, Value>) {
     position.insert("Amount".to_string(), json_number(total_quantity));
 }
 
-/// Whether a raw JSON position object is the same position as `pos`.
+/// How a position in the file was recognized, from weakest to strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PositionMatch {
+    /// Same ticker and class. The file has no name, so the name may come from
+    /// the quote.
+    Ticker,
+    /// Same name, ticker and class.
+    Name,
+    Id,
+}
+
+/// Compare a raw JSON position object with `pos`.
 ///
-/// Matches by `Id` when both sides have one, so two positions with the same
-/// name, ticker and class are never confused. Falls back to name + ticker +
-/// asset class for files written before ids existed.
-pub(super) fn json_matches_position(obj: &Map<String, Value>, pos: &PortfolioPosition) -> bool {
-    if let (Some(id), Some(json_id)) = (pos.id(), obj.get("Id").and_then(|v| v.as_str())) {
-        return id == json_id;
+/// If both have an `Id`, only the id counts. Files written before ids existed
+/// are compared by name, ticker and asset class. Returns `None` if they are
+/// different positions.
+fn match_position(obj: &Map<String, Value>, pos: &PortfolioPosition) -> Option<PositionMatch> {
+    let field = |key: &str| obj.get(key).and_then(Value::as_str);
+    if let (Some(id), Some(json_id)) = (pos.id(), field("Id")) {
+        return (id == json_id).then_some(PositionMatch::Id);
     }
-    let str_field = |key: &str| obj.get(key).and_then(|v| v.as_str());
-    let name_match = match (pos.get_name_option(), obj.get("Name")) {
-        (Some(name), Some(_)) => str_field("Name") == Some(name),
-        (None, None) => true,
-        _ => false,
-    };
-    let ticker_match = match (pos.get_ticker(), obj.get("Ticker")) {
-        (Some(ticker), Some(_)) => str_field("Ticker") == Some(ticker),
-        (None, None) => true,
-        _ => false,
-    };
-    let asset_class_match = str_field("AssetClass") == Some(pos.get_asset_class());
-    name_match && ticker_match && asset_class_match
+    if field("Ticker") != pos.get_ticker() || field("AssetClass") != Some(pos.get_asset_class()) {
+        return None;
+    }
+    if field("Name") == pos.get_name_option() {
+        return Some(PositionMatch::Name);
+    }
+    (field("Name").is_none() && pos.get_ticker().is_some()).then_some(PositionMatch::Ticker)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::position::{PortfolioPosition, PriceStatus};
+
+    fn json_matches_position(obj: &Map<String, Value>, pos: &PortfolioPosition) -> bool {
+        match_position(obj, pos).is_some()
+    }
 
     fn raw(id: Option<&str>, class: &str) -> Map<String, Value> {
         let mut v = serde_json::json!({"Ticker": "FAKE", "AssetClass": class, "Amount": 1});
@@ -652,10 +675,10 @@ mod tests {
         format!("{:#}", result.unwrap_err())
     }
 
-    /// The app with the file content swapped for `positions_str`.
-    fn with_file(dir: &tempfile::TempDir, positions_str: &str) -> App {
-        let (mut app, _) = purchase_app(dir);
-        app.positions_str = positions_str.to_string();
+    /// The app after another program replaced the file with `content`.
+    fn with_file(dir: &tempfile::TempDir, content: &str) -> App {
+        let (app, path) = purchase_app(dir);
+        std::fs::write(path, content).unwrap();
         app
     }
 
@@ -701,6 +724,47 @@ mod tests {
         assert!(app.try_receive_historic_update());
         assert_eq!(app.historic_data, Some(vec![(0.0, 1.0)]));
         assert!(!app.flash_state);
+    }
+
+    #[test]
+    fn test_updates_wait_while_a_purchase_is_edited() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = purchase_app(&dir);
+        let (tx, rx) = mpsc::unbounded_channel();
+        app.set_portfolio_receiver(rx);
+        app.enter_edit_mode();
+        tx.send((Portfolio::new(), NetworkStatus::Partial)).unwrap();
+        assert!(!app.try_receive_portfolio_update());
+        assert_eq!(
+            app.selected_portfolio_position().unwrap().get_name(),
+            "Fake"
+        );
+
+        app.exit_edit_mode();
+        tx.send((Portfolio::new(), NetworkStatus::Partial)).unwrap();
+        assert!(app.try_receive_portfolio_update());
+    }
+
+    #[test]
+    fn test_saving_keeps_changes_made_by_other_programs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = format!(
+            r#"[{{"Name": "New", "AssetClass": "Cash", "Amount": 5}},
+                {{{FAKE}, "Amount": 3, "Purchases": [
+                    {{"Date": "2024-01-01", "Quantity": 1}},
+                    {{"Date": "2025-01-01", "Quantity": 2, "Price": 10.5, "Broker": "B"}}]}}]"#
+        );
+        let mut app = with_file(&dir, &file);
+        app.selected_purchase = 1;
+        app.save_purchase_edit_to_file("2025-01-02", 4.0, 11.0)
+            .unwrap();
+        let saved = std::fs::read_to_string(&app.data_file_path).unwrap();
+        let saved: Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(saved[0]["Name"], "New");
+        assert_eq!(
+            saved[1]["Purchases"][1],
+            json!({"Date": "2025-01-02", "Quantity": 4.0, "Price": 11.0, "Broker": "B"})
+        );
     }
 
     #[test]
@@ -840,22 +904,8 @@ mod tests {
         app.enter_edit_purchase_mode();
         assert_eq!(app.mode, AppMode::AddPurchase);
 
-        // Without a readable file, without the position in it, or without a
-        // purchase list for it, the price is not prefilled.
-        app.selected_purchase = 1;
-        for file in [
-            "not json",
-            r#"[{"Name": "Other", "AssetClass": "Cash"}]"#,
-            r#"[{"Name": "Fake", "Ticker": "FAKE", "AssetClass": "Stocks", "Purchases": 3}]"#,
-        ] {
-            app.positions_str = file.into();
-            app.purchase_price_input = "stale".into();
-            app.enter_edit_purchase_mode();
-            assert_eq!(app.purchase_quantity_input, "2", "{file}");
-            assert_eq!(app.purchase_price_input, "", "{file}");
-        }
-
         app.edit_input = "1".into();
+        app.purchase_quantity_input = "2".into();
         app.exit_edit_mode();
         assert_eq!(app.mode, AppMode::Normal);
         assert!(app.edit_input.is_empty() && app.purchase_quantity_input.is_empty());
@@ -942,7 +992,7 @@ mod tests {
             json!({"Date": "2026-02-03", "Quantity": 1.5, "Price": 12.0})
         );
 
-        // Edit the newest purchase (still the 2025 one in `positions_str`).
+        // Edit the newest purchase (still the 2025 one in `portfolio`).
         app.selected_purchase = 1;
         app.mode = AppMode::EditPurchase;
         app.purchase_date_input = "2025-01-02".into();
@@ -985,20 +1035,52 @@ mod tests {
             .to_string_lossy()
             .into();
         let message = error_of(app.save_purchase_to_file("2026-01-01", 1.0, 0.0));
-        assert!(
-            message.starts_with("failed to write to file: "),
-            "{message}"
-        );
+        assert!(message.starts_with("failed to read file: "), "{message}");
 
-        app.positions_str = "{".into();
+        // A directory in place of the backup makes the write fail.
+        let (app, path) = purchase_app(&dir);
+        let backup = dir.path().join("positions.json.bak");
+        std::fs::create_dir(&backup).unwrap();
+        let message = error_of(app.save_purchase_to_file("2026-01-01", 1.0, 0.0));
+        let expected = format!("failed to write to file: {}", path.display());
+        assert!(message.starts_with(&expected), "{message}");
+        std::fs::remove_dir(&backup).unwrap();
+
+        let app = with_file(&dir, "{");
         assert!(error_of(app.save_purchase_to_file("2026-01-01", 1.0, 0.0))
             .starts_with("failed to parse original portfolio data"));
 
-        app.positions_str = r#"[{"Name": "Other", "AssetClass": "Cash"}, 3]"#.into();
+        let mut app = with_file(&dir, r#"[{"Name": "Other", "AssetClass": "Cash"}, 3]"#);
         assert_eq!(
             error_of(app.save_purchase_to_file("2026-01-01", 1.0, 0.0)),
             "Could not find position 'Fake' in original data"
         );
+
+        // Which of the two was selected is unknown, so neither may change.
+        let twins = format!("[{{{FAKE}, \"Amount\": 1}}, {{{FAKE}, \"Amount\": 5}}]");
+        let twin = with_file(&dir, &twins);
+        assert_eq!(
+            error_of(twin.save_purchase_to_file("2026-01-01", 7.0, 0.0)),
+            "Several positions match 'Fake'. Give each one its own \"Id\" in the file"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), twins);
+
+        // The recorded name is a better match than a missing one.
+        let unnamed = r#""Name": null, "Ticker": "FAKE", "AssetClass": "Stocks""#;
+        let files = [
+            (format!("[{{{unnamed}, \"Amount\": 1}}]"), 0),
+            (
+                format!("[{{{unnamed}, \"Amount\": 1}}, {{{FAKE}, \"Amount\": 5}}]"),
+                1,
+            ),
+        ];
+        for (file, index) in files {
+            let app = with_file(&dir, &file);
+            app.save_purchase_to_file("2026-01-01", 7.0, 0.0).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let saved: Value = serde_json::from_str(&saved).unwrap();
+            assert_eq!(saved[index]["Amount"], json!(7.0), "{file}");
+        }
 
         app.selected_position = 5;
         assert_eq!(
@@ -1050,18 +1132,15 @@ mod tests {
             edit(&format!("[{{{FAKE}, \"Purchases\": {{}}}}]"), 1),
             "Purchases field is not an array"
         );
-        assert_eq!(
-            edit(&format!("[{{{FAKE}, \"Purchases\": []}}]"), 1),
-            "Could not find purchase to edit"
-        );
-        assert_eq!(
-            edit(&format!("[{{{FAKE}, \"Purchases\": [1, 2]}}]"), 0),
-            "Could not find purchase to edit"
-        );
-        assert_eq!(
-            edit(&format!("[{{{FAKE}, \"Purchases\": [1, 2]}}]"), 1),
-            "Invalid purchase data - not an object"
-        );
+        assert_eq!(edit("[]", 0), "No purchase selected");
+        // Removed, or replaced by another purchase.
+        let other = r#"{"Date": "2025-01-01", "Quantity": 9, "Price": 10.5}"#;
+        for purchases in ["", &format!("{other}, {other}")] {
+            assert_eq!(
+                edit(&format!("[{{{FAKE}, \"Purchases\": [{purchases}]}}]"), 1),
+                "The purchase was changed in the file. Please try again"
+            );
+        }
     }
 
     #[test]
@@ -1104,7 +1183,7 @@ mod tests {
             &obj(json!({"Name": "N", "Ticker": "X", "AssetClass": "Stocks"})),
             named
         ));
-        assert!(!json_matches_position(
+        assert!(json_matches_position(
             &obj(json!({"Ticker": "T", "AssetClass": "Stocks"})),
             named
         ));

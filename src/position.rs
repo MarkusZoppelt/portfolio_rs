@@ -71,7 +71,7 @@ impl ExcludedBasis {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "PascalCase")]
 pub struct Purchase {
     // Optional ISO date string (e.g., 2024-01-15)
