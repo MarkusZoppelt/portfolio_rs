@@ -742,14 +742,7 @@ fn render_balances(f: &mut Frame, area: Rect, app: &App) {
     )
     .height(1);
 
-    let help_text = match app.mode {
-        AppMode::Normal => {
-            "Navigation: j/k (select) | e (edit) | h/l (tabs) | r (refresh) | q (quit)"
-        }
-        AppMode::PurchaseList => "Purchase List: j/k (select) | Enter/a (add) | Esc (back)",
-        AppMode::AddPurchase => "Add Purchase: Tab (next field) | Enter (save) | Esc (cancel)",
-        AppMode::EditPurchase => "Edit Purchase: Tab (next field) | Enter (save) | Esc (cancel)",
-    };
+    let help_text = "Navigation: j/k (select) | e (edit) | h/l (tabs) | r (refresh) | q (quit)";
 
     let widths: Vec<Constraint> = columns
         .iter()
@@ -849,7 +842,7 @@ fn render_asset_breakdown_grouped(f: &mut Frame, area: Rect, portfolio: &Portfol
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::test_support::{app_with, buffer_text, disabled, render, POSITIONS};
+    use crate::tui::test_support::{app_with, disabled, render, POSITIONS};
     use crate::tui::DisabledComponents;
     use ratatui::{backend::TestBackend, Terminal};
 
@@ -1075,34 +1068,6 @@ mod tests {
             "balance",
         ]);
         assert_shows(&render(&app, W, H), &["All balance columns are disabled"]);
-    }
-
-    #[tokio::test]
-    async fn balances_title_names_the_mode() {
-        let mut app = app_with(POSITIONS).await;
-        app.current_tab = Tab::Balances;
-        // These modes draw their own screens, so draw the table directly.
-        for (mode, title) in [
-            (
-                AppMode::PurchaseList,
-                "Purchase List: j/k (select) | Enter/a (add) | Esc (back)",
-            ),
-            (
-                AppMode::AddPurchase,
-                "Add Purchase: Tab (next field) | Enter (save) | Esc (cancel)",
-            ),
-            (
-                AppMode::EditPurchase,
-                "Edit Purchase: Tab (next field) | Enter (save) | Esc (cancel)",
-            ),
-        ] {
-            app.mode = mode;
-            let mut terminal = Terminal::new(TestBackend::new(W, H)).unwrap();
-            terminal
-                .draw(|f| render_balances(f, f.area(), &app))
-                .unwrap();
-            assert_shows(&buffer_text(&terminal), &[title]);
-        }
     }
 
     const PURCHASES: &str = r#"[{"Name": "Mystery", "Ticker": "ZZZ", "AssetClass": "Stocks", "Amount": 3,
