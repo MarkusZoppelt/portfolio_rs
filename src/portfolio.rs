@@ -393,6 +393,14 @@ impl Portfolio {
     }
 
     // Print the allocation in descending order %-wise
+    /// Returns [`Self::get_allocation`] as a list, largest share first.
+    /// Classes with equal shares are sorted by name.
+    pub fn sorted_allocation(&self) -> Vec<(String, f64)> {
+        let mut allocation: Vec<_> = self.get_allocation().into_iter().collect();
+        allocation.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        allocation
+    }
+
     pub fn print_allocation(&self) {
         print!("{}", self.render_allocation());
     }
@@ -400,14 +408,9 @@ impl Portfolio {
     /// The allocation list as printed by [`Self::print_allocation`].
     pub fn render_allocation(&self) -> String {
         let mut out = String::new();
-        let allocation = self.get_allocation();
-
-        // create a vector and sort it by the %-value of the allocation in descending order
-        let mut allocation_vec: Vec<(&String, &f64)> = allocation.iter().collect();
-        allocation_vec.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(Ordering::Equal));
 
         let _ = writeln!(out, "====================================");
-        for (asset_class, percentage) in allocation_vec {
+        for (asset_class, percentage) in self.sorted_allocation() {
             let _ = writeln!(out, "{asset_class: >12} | {percentage: >10.2}");
         }
         out
@@ -435,6 +438,10 @@ impl Portfolio {
                 fill: '•',
             })
             .collect();
+        // The chart needs a positive total.
+        if data.iter().map(|slice| slice.value).sum::<f32>() <= 0.0 {
+            return;
+        }
 
         Chart::new()
             .legend(true)
@@ -780,6 +787,23 @@ mod tests {
         ));
         assert_eq!(only_missing.get_total_value(), 0.0);
         assert!(only_missing.get_allocation().is_empty());
+    }
+
+    #[test]
+    fn test_sorted_allocation_breaks_ties_by_name() {
+        let mut portfolio = Portfolio::new();
+        for (class, amount) in [("C", 25.0), ("A", 25.0), ("D", 40.0), ("B", 10.0)] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                None,
+                class,
+                amount,
+                amount,
+                PriceStatus::Live,
+            ));
+        }
+        let classes = portfolio.sorted_allocation();
+        let classes: Vec<&str> = classes.iter().map(|(class, _)| class.as_str()).collect();
+        assert_eq!(classes, ["D", "A", "C", "B"]);
     }
 
     /// Values near the end of the Decimal range must not panic anywhere.

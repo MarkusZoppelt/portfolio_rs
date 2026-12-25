@@ -5,7 +5,6 @@
 //! application exclusively through it. All DTOs serialize as `camelCase`
 //! JSON so they can be consumed directly by web frontends.
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -426,17 +425,15 @@ impl AppState {
     pub async fn get_allocation(&self) -> Vec<AllocationItemDto> {
         let portfolio = self.portfolio().await;
         let total = portfolio.total_value_dec();
-        let mut items: Vec<AllocationItemDto> = portfolio
-            .get_allocation()
+        portfolio
+            .sorted_allocation()
             .into_iter()
             .map(|(asset_class, percent)| AllocationItemDto {
                 asset_class,
                 percent,
                 value: to_f64(total.saturating_mul(dec(percent)) / Decimal::ONE_HUNDRED),
             })
-            .collect();
-        items.sort_by(|a, b| b.percent.partial_cmp(&a.percent).unwrap_or(Ordering::Equal));
-        items
+            .collect()
     }
 
     pub async fn get_performance(&self) -> PerformanceDto {

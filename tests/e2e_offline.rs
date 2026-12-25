@@ -901,6 +901,24 @@ const MISSING_AMOUNT: &str = r#"[
  }
 ]"#;
 
+/// Without any price there is nothing to draw, which must not be an error.
+#[test]
+fn test_allocation_without_prices() {
+    let tmp = TempDir::new().unwrap();
+    let file = tmp.path().join("p.json");
+    std::fs::write(
+        &file,
+        r#"[{"Ticker": "FAKE", "AssetClass": "Stocks", "Amount": 1}]"#,
+    )
+    .unwrap();
+    bin()
+        .args(["allocation", file.to_str().unwrap()])
+        .current_dir(tmp.path())
+        .assert()
+        .success()
+        .stdout("====================================\n");
+}
+
 /// Every command that reads positions refuses an unparseable file with exit
 /// code 2 instead of showing an empty portfolio.
 #[test]

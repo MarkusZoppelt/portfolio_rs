@@ -949,11 +949,8 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 }
 
 fn render_asset_breakdown_grouped(f: &mut Frame, area: Rect, portfolio: &Portfolio, app: &App) {
-    let allocation = portfolio.get_allocation();
-    let mut allocation_vec: Vec<(&String, &f64)> = allocation.iter().collect();
-    allocation_vec.sort_by(|a, b| b.1.partial_cmp(a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    let items: Vec<ListItem> = allocation_vec
+    let items: Vec<ListItem> = portfolio
+        .sorted_allocation()
         .iter()
         .map(|(asset_class, percentage)| {
             // The trend color of the first position in this asset class

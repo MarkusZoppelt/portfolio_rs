@@ -124,8 +124,8 @@ impl Review {
         }
 
         // Check for asset classes in portfolio but not in policy
-        for (asset_class, actual_percent) in &actual_allocation {
-            if policy.get_allocation(asset_class).is_none() {
+        for (asset_class, actual_percent) in portfolio.sorted_allocation() {
+            if policy.get_allocation(&asset_class).is_none() {
                 findings.push(Finding {
                     severity: Severity::Warning,
                     category: "Unknown Asset Class".to_string(),
@@ -321,8 +321,7 @@ fn check_constraints(
 
     // Asset class concentration
     if let Some(limit) = policy.constraints.asset_class_limit_percent {
-        let allocation = portfolio.get_allocation();
-        for (asset_class, percent) in allocation {
+        for (asset_class, percent) in portfolio.sorted_allocation() {
             if percent > limit {
                 checks.push(ConstraintCheck {
                     name: "Asset Class Limit".to_string(),
