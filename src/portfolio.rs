@@ -42,17 +42,17 @@ impl Portfolio {
 
     pub fn sort_positions_by_value_desc(&mut self) {
         self.positions.sort_by(|a, b| {
-            b.get_balance()
-                .partial_cmp(&a.get_balance())
+            b.balance()
+                .partial_cmp(&a.balance())
                 .unwrap_or(Ordering::Equal)
         });
     }
 
-    pub fn get_total_value(&self) -> f64 {
+    pub fn total_value(&self) -> f64 {
         to_f64(self.total_value_dec())
     }
 
-    /// [`Self::get_total_value`] as a [`Decimal`].
+    /// [`Self::total_value`] as a [`Decimal`].
     pub fn total_value_dec(&self) -> Decimal {
         saturating_sum(self.positions.iter().map(PortfolioPosition::balance_dec))
     }
@@ -62,7 +62,7 @@ impl Portfolio {
     fn market_priced_securities(&self) -> impl Iterator<Item = &PortfolioPosition> {
         self.positions
             .iter()
-            .filter(|position| position.get_ticker().is_some() && position.has_market_price())
+            .filter(|position| position.ticker().is_some() && position.has_market_price())
     }
 
     /// Current base-currency value of [`Self::market_priced_securities`].
@@ -109,7 +109,7 @@ impl Portfolio {
         self.positions
             .iter()
             .filter(|p| !p.is_cash() && p.has_market_price() && p.total_invested_dec().is_none())
-            .filter(|p| p.get_amount() > 0.0)
+            .filter(|p| p.amount() > 0.0)
             .collect()
     }
 
@@ -143,19 +143,19 @@ impl Portfolio {
             .filter_map(|position| {
                 let pct = position.daily_variation_percent()?;
                 let pnl = position.day_pnl_dec()?;
-                Some((position.get_name().to_string(), pct, to_f64(pnl)))
+                Some((position.display_name().to_string(), pct, to_f64(pnl)))
             })
             .collect()
     }
 
     /// Value of the currently held, priced ticker positions at `date`, at
     /// current quantities and the current FX rate.
-    pub async fn get_historic_securities_value(&self, date: DateTime<Utc>) -> Result<f64> {
+    pub async fn historic_securities_value(&self, date: DateTime<Utc>) -> Result<f64> {
         Ok(self.historic_and_current_securities_value(date).await?.0)
     }
 
-    /// [`Self::get_historic_securities_value`] with an explicit [`QuoteProvider`].
-    pub async fn get_historic_securities_value_with<P: QuoteProvider>(
+    /// [`Self::historic_securities_value`] with an explicit [`QuoteProvider`].
+    pub async fn historic_securities_value_with<P: QuoteProvider>(
         &self,
         provider: &P,
         date: DateTime<Utc>,
@@ -186,7 +186,7 @@ impl Portfolio {
         let positions: Vec<&PortfolioPosition> = self.market_priced_securities().collect();
         let tasks = positions
             .iter()
-            .filter_map(|position| position.get_ticker())
+            .filter_map(|position| position.ticker())
             .map(|ticker| provider.close_before(ticker, date));
         let results = join_all(tasks).await;
         historic_and_current_from(positions, results)
@@ -205,7 +205,7 @@ impl Portfolio {
     /// `Stocks` and `stocks`, the result has one entry, named like the first
     /// of them in the portfolio. Positions without a market price are left
     /// out. The map is empty if the total value is zero.
-    pub fn get_allocation(&self) -> HashMap<String, f64> {
+    pub fn allocation(&self) -> HashMap<String, f64> {
         let total_value = self.total_value_dec();
         if total_value.is_zero() {
             return HashMap::new();
@@ -218,7 +218,7 @@ impl Portfolio {
             if !position.has_market_price() {
                 continue;
             }
-            let class = position.get_asset_class();
+            let class = position.asset_class();
             let (_, balance) = balances
                 .entry(class.to_lowercase())
                 .or_insert_with(|| (class.to_string(), Decimal::ZERO));
@@ -268,7 +268,7 @@ impl Portfolio {
                 "-".to_string()
             } else if position.price_status() == PriceStatus::FxUnavailable && price > 0.0 {
                 format!("{price:.2} {}", price_ccy.unwrap_or_default())
-            } else if position.get_ticker().is_none() {
+            } else if position.ticker().is_none() {
                 // A manual holding is valued by hand; it has no price.
                 "-".to_string()
             } else if !position.has_market_price() {
@@ -284,9 +284,9 @@ impl Portfolio {
                 "n/a".to_string()
             };
 
-            let asset_class = position.get_asset_class();
+            let asset_class = position.asset_class();
             table.add_row(vec![
-                Cell::new(position.get_name()),
+                Cell::new(position.display_name()),
                 Cell::new(asset_class).fg(asset_class_color(asset_class)),
                 right(format!("{:.4}", to_f64(position.quantity_dec()))),
                 right(money_or_dash(unless_cash(position.average_cost()))),
@@ -333,7 +333,7 @@ impl Portfolio {
             }
             let labels = positions
                 .iter()
-                .map(|position| position.get_ticker().unwrap_or_else(|| position.get_name()))
+                .map(|position| position.ticker().unwrap_or_else(|| position.display_name()))
                 .collect::<Vec<_>>()
                 .join(", ");
             let _ = writeln!(
@@ -393,10 +393,10 @@ impl Portfolio {
     }
 
     // Print the allocation in descending order %-wise
-    /// Returns [`Self::get_allocation`] as a list, largest share first.
+    /// Returns [`Self::allocation`] as a list, largest share first.
     /// Classes with equal shares are sorted by name.
     pub fn sorted_allocation(&self) -> Vec<(String, f64)> {
-        let mut allocation: Vec<_> = self.get_allocation().into_iter().collect();
+        let mut allocation: Vec<_> = self.allocation().into_iter().collect();
         allocation.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         allocation
     }
@@ -432,8 +432,8 @@ impl Portfolio {
             .iter()
             .zip(colors.into_iter().cycle())
             .map(|(position, color)| piechart::Data {
-                label: position.get_name().to_string(),
-                value: position.get_balance() as f32,
+                label: position.display_name().to_string(),
+                value: position.balance() as f32,
                 color: Some(color.into()),
                 fill: '•',
             })
@@ -540,7 +540,7 @@ impl Portfolio {
 }
 
 /// Look up the share of `asset_class` in the result of
-/// [`Portfolio::get_allocation`], ignoring case. A class that is not in the
+/// [`Portfolio::allocation`], ignoring case. A class that is not in the
 /// portfolio has a share of 0.
 pub(crate) fn asset_class_percent(allocation: &HashMap<String, f64>, asset_class: &str) -> f64 {
     allocation
@@ -562,7 +562,7 @@ fn historic_and_current_from(
     let mut errors = Vec::new();
     let mut closes = Vec::with_capacity(positions.len());
     for (position, close) in positions.iter().zip(results) {
-        let label = position.get_ticker().unwrap_or(position.get_name());
+        let label = position.ticker().unwrap_or(position.display_name());
         let close = match close {
             Ok(close) => Some(close),
             Err(QuoteError::Unavailable(_)) => None,
@@ -759,20 +759,20 @@ mod tests {
         let bond = PortfolioPosition::for_test(Some("TLT"), "Bonds", 2.0, 50.0, PriceStatus::Live);
         let cash = PortfolioPosition::for_test(None, "Cash", 25.0, 0.0, PriceStatus::Live);
 
-        assert_eq!(unavailable.get_balance(), 0.0);
+        assert_eq!(unavailable.balance(), 0.0);
 
         let mut portfolio = Portfolio::new();
         portfolio.add_position(unavailable);
         portfolio.add_position(bond);
         portfolio.add_position(cash);
 
-        assert_eq!(portfolio.get_total_value(), 125.0);
+        assert_eq!(portfolio.total_value(), 125.0);
 
         let missing = portfolio.positions_without_price();
         assert_eq!(missing.len(), 1);
-        assert_eq!(missing[0].get_ticker(), Some("SPY"));
+        assert_eq!(missing[0].ticker(), Some("SPY"));
 
-        let allocation = portfolio.get_allocation();
+        let allocation = portfolio.allocation();
         assert!(!allocation.contains_key("Stocks"));
         assert!((allocation["Bonds"] - 80.0).abs() < 1e-9);
         assert!((allocation["Cash"] - 20.0).abs() < 1e-9);
@@ -785,8 +785,8 @@ mod tests {
             50_000.0,
             PriceStatus::Unavailable,
         ));
-        assert_eq!(only_missing.get_total_value(), 0.0);
-        assert!(only_missing.get_allocation().is_empty());
+        assert_eq!(only_missing.total_value(), 0.0);
+        assert!(only_missing.allocation().is_empty());
     }
 
     #[test]
@@ -830,7 +830,7 @@ mod tests {
         )
         .await;
         let max = to_f64(Decimal::MAX);
-        assert_eq!(portfolio.get_total_value(), max);
+        assert_eq!(portfolio.total_value(), max);
         assert_eq!(portfolio.value_breakdown().cash, Decimal::MAX);
         let policy = crate::policy::default_balanced_growth_policy();
         let context = crate::context::PortfolioContext::from_portfolio(&portfolio, "EUR", "");
@@ -855,7 +855,7 @@ mod tests {
                 PriceStatus::Live,
             ));
         }
-        let allocation = portfolio.get_allocation();
+        let allocation = portfolio.allocation();
         assert_eq!(allocation.len(), 2);
         assert_eq!(allocation["Öl"], 80.0);
         assert_eq!(asset_class_percent(&allocation, "ÖL"), 80.0);
@@ -880,7 +880,7 @@ mod tests {
         // Cash and unpriced positions are not market-return candidates.
         let candidates: Vec<_> = portfolio
             .market_priced_securities()
-            .map(|p| p.get_ticker().unwrap())
+            .map(|p| p.ticker().unwrap())
             .collect();
         assert_eq!(candidates, vec!["FAKE", "NEW"]);
         assert_eq!(portfolio.current_securities_value(), 1600.0);
@@ -894,7 +894,7 @@ mod tests {
 
         // The old basis (total incl. cash vs. securities-only historic) was wrong.
         assert_ne!(
-            period_return_percent(portfolio.get_total_value(), historic),
+            period_return_percent(portfolio.total_value(), historic),
             Some(10.0)
         );
     }
@@ -957,7 +957,7 @@ mod tests {
 
         // Old basis: total value (incl. cash) minus invested treated cash as profit
         // and would have hidden the securities loss.
-        let old_pnl = portfolio.get_total_value() - invested;
+        let old_pnl = portfolio.total_value() - invested;
         assert!(old_pnl > 0.0);
         assert!(pnl < 0.0);
 
@@ -1149,7 +1149,7 @@ mod coverage_tests {
         let portfolio = Portfolio::default();
         assert!(portfolio.positions.is_empty());
         assert!(!portfolio.quotes_fixture);
-        assert_eq!(portfolio.get_total_value(), 0.0);
+        assert_eq!(portfolio.total_value(), 0.0);
     }
 
     #[test]
@@ -1196,7 +1196,7 @@ mod coverage_tests {
         };
         let date = Utc.with_ymd_and_hms(2026, 1, 5, 0, 0, 0).unwrap();
         let value = portfolio
-            .get_historic_securities_value_with(&provider, date)
+            .historic_securities_value_with(&provider, date)
             .await
             .unwrap();
         assert_eq!(value, 1000.0, "FAKEB has no close and is left out");

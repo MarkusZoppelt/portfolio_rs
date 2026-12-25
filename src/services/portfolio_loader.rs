@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::config::configured_base_currency;
 use crate::position::{
-    apply_quote_result, from_string, fx_symbol, handle_position_with, ExcludedBasis,
+    apply_quote_result, fx_symbol, handle_position_with, positions_from_str, ExcludedBasis,
     PortfolioPosition, PriceStatus,
 };
 use crate::services::quotes::{AnyProvider, QuoteProvider};
@@ -155,7 +155,7 @@ pub async fn create_live_portfolio_in(
 /// error is printed when `log_errors`). Not generic, so it is compiled once
 /// rather than per quote provider.
 fn parse_positions(positions_str: &str, log_errors: bool) -> Option<Vec<PortfolioPosition>> {
-    match from_string(positions_str) {
+    match positions_from_str(positions_str) {
         Ok(positions) => Some(positions),
         Err(e) => {
             if log_errors {
@@ -204,7 +204,7 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
     let mut ticker_positions = 0usize;
     let mut live_ticker_positions = 0usize;
     for position in &portfolio.positions {
-        if position.get_ticker().is_none() {
+        if position.ticker().is_none() {
             continue;
         }
         ticker_positions += 1;
@@ -270,12 +270,12 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
     let needed: HashSet<String> = portfolio
         .positions
         .iter()
-        .filter(|p| p.get_ticker().is_some() && !p.has_market_price())
+        .filter(|p| p.ticker().is_some() && !p.has_market_price())
         .filter_map(|p| {
             p.price_currency()
                 .map(str::to_string)
                 .or_else(|| {
-                    p.get_ticker()
+                    p.ticker()
                         .and_then(|t| provider.last_known(t))
                         .and_then(|(_, c)| c)
                 })
@@ -303,7 +303,7 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
         div(dec(scale), dec(price))
     };
     for position in &mut portfolio.positions {
-        let Some(ticker) = position.get_ticker().map(str::to_string) else {
+        let Some(ticker) = position.ticker().map(str::to_string) else {
             continue;
         };
         if position.has_market_price() {
@@ -373,7 +373,7 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
             .positions_without_price()
             .into_iter()
             .filter(|p| p.price_status() == PriceStatus::Unavailable)
-            .filter_map(|p| p.get_ticker());
+            .filter_map(|p| p.ticker());
         for ticker in unavailable {
             eprintln!("Warning: no market price for {ticker}; position excluded from totals");
         }
@@ -475,7 +475,7 @@ mod tests {
             PriceStatus::Live,
         ));
         // 2 * 100 USD * 0.5 EUR/USD + 50 EUR cash
-        assert_eq!(portfolio.get_total_value(), 150.0);
+        assert_eq!(portfolio.total_value(), 150.0);
     }
 
     #[test]
@@ -499,7 +499,7 @@ mod tests {
             0.0,
             PriceStatus::Live,
         ));
-        assert_eq!(portfolio.get_total_value(), 50.0);
+        assert_eq!(portfolio.total_value(), 50.0);
         assert_eq!(portfolio.positions_without_price().len(), 1);
     }
 
@@ -510,19 +510,19 @@ mod tests {
         same.price_currency = Some("EUR".to_string());
         apply_fx(&mut same, "EUR", &fx);
         assert_eq!(same.fx_rate(), None);
-        assert_eq!(same.get_balance(), 200.0);
+        assert_eq!(same.balance(), 200.0);
 
         let mut unknown = usd_position();
         unknown.price_currency = None;
         apply_fx(&mut unknown, "EUR", &fx);
         assert_eq!(unknown.price_status(), PriceStatus::Live);
-        assert_eq!(unknown.get_balance(), 200.0);
+        assert_eq!(unknown.balance(), 200.0);
 
         let mut pence = usd_position();
         pence.price_currency = Some("GBp".to_string());
         apply_fx(&mut pence, "GBP", &fx);
         assert_eq!(pence.fx_rate(), Some(0.01));
-        assert_eq!(pence.get_balance(), 2.0);
+        assert_eq!(pence.balance(), 2.0);
     }
 
     const FAKE_POSITIONS: &str = r#"[
@@ -552,7 +552,7 @@ mod tests {
         portfolio
             .positions
             .iter()
-            .find(|p| p.get_ticker() == Some(ticker))
+            .find(|p| p.ticker() == Some(ticker))
             .unwrap()
     }
 
@@ -569,16 +569,16 @@ mod tests {
 
         let us = by_ticker(&portfolio, "FAKEUS");
         assert_eq!(us.price_status(), PriceStatus::Live);
-        assert!((us.get_balance() - 120.0).abs() < 1e-9);
+        assert!((us.balance() - 120.0).abs() < 1e-9);
         // Missing purchase price filled from the historic close.
         assert!((us.total_invested().unwrap() - 100.0).abs() < 1e-9);
         assert!((us.pnl().unwrap() - 20.0).abs() < 1e-9);
 
         // 4 * 50 EUR at 0.8 EUR per USD = 250 USD.
         let eu = by_ticker(&portfolio, "FAKEEU");
-        assert!((eu.get_balance() - 250.0).abs() < 1e-9);
+        assert!((eu.balance() - 250.0).abs() < 1e-9);
 
-        assert!((portfolio.get_total_value() - 1370.0).abs() < 1e-9);
+        assert!((portfolio.total_value() - 1370.0).abs() < 1e-9);
     }
 
     /// Positions that do not parse give an empty, disconnected portfolio,
@@ -609,7 +609,7 @@ mod tests {
         .await;
         let eu = by_ticker(&portfolio, "FAKEEU");
         assert_eq!(eu.price_status(), PriceStatus::FxUnavailable);
-        assert!((portfolio.get_total_value() - 1120.0).abs() < 1e-9);
+        assert!((portfolio.total_value() - 1120.0).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -627,7 +627,7 @@ mod tests {
             by_ticker(&portfolio, "FAKEUS").price_status(),
             PriceStatus::Unavailable
         );
-        assert!((portfolio.get_total_value() - 1000.0).abs() < 1e-9);
+        assert!((portfolio.total_value() - 1000.0).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -694,30 +694,30 @@ mod tests {
         assert_eq!(us.price_currency(), Some("USD"));
         assert!((us.fx_rate().unwrap() - 0.8).abs() < 1e-9);
         // 2 * 100 USD * 0.8 EUR/USD
-        assert!((us.get_balance() - 160.0).abs() < 1e-9);
+        assert!((us.balance() - 160.0).abs() < 1e-9);
         // Purchase without a price is filled from close_on (80), not persisted.
-        assert!(us.get_purchases()[0].price.is_none());
+        assert!(us.purchases()[0].price.is_none());
         assert!(
-            (crate::money::to_f64(us.get_purchases()[0].effective_price().unwrap()) - 80.0).abs()
+            (crate::money::to_f64(us.purchases()[0].effective_price().unwrap()) - 80.0).abs()
                 < 1e-9
         );
         // Name lookup missed; the position is kept and the ticker is the fallback.
-        assert_eq!(us.get_name_option(), None);
-        assert_eq!(us.get_name(), "FAKEUS");
+        assert_eq!(us.name(), None);
+        assert_eq!(us.display_name(), "FAKEUS");
 
         let eu = by_ticker(&portfolio, "FAKEEU");
         assert_eq!(eu.price_status(), PriceStatus::Live);
         assert_eq!(eu.fx_rate(), None);
-        assert!((eu.get_balance() - 200.0).abs() < 1e-9);
-        assert_eq!(eu.get_name(), "Fake Europe");
+        assert!((eu.balance() - 200.0).abs() < 1e-9);
+        assert_eq!(eu.display_name(), "Fake Europe");
 
         let missing = by_ticker(&portfolio, "MISSING");
         assert_eq!(missing.price_status(), PriceStatus::Unavailable);
-        assert_eq!(missing.get_balance(), 0.0);
-        assert_eq!(missing.get_name(), "Missing Co");
+        assert_eq!(missing.balance(), 0.0);
+        assert_eq!(missing.display_name(), "Missing Co");
 
         // 160 + 200 + 50 cash; MISSING excluded.
-        assert!((portfolio.get_total_value() - 410.0).abs() < 1e-9);
+        assert!((portfolio.total_value() - 410.0).abs() < 1e-9);
     }
 
     #[tokio::test]
@@ -745,7 +745,7 @@ mod tests {
             PriceStatus::Unavailable
         );
         // FAKEEU 200 + cash 50; FAKEUS excluded, not mixed in.
-        assert!((portfolio.get_total_value() - 250.0).abs() < 1e-9);
+        assert!((portfolio.total_value() - 250.0).abs() < 1e-9);
     }
 
     #[test]
@@ -912,7 +912,7 @@ mod tests {
         assert_eq!(status, NetworkStatus::Partial);
         let boom = by_ticker(&portfolio, "BOOM");
         assert_eq!(boom.price_status(), PriceStatus::Unavailable);
-        assert_eq!(boom.get_balance(), 0.0);
+        assert_eq!(boom.balance(), 0.0);
         assert_eq!(
             by_ticker(&portfolio, "FAKEUS").price_status(),
             PriceStatus::Live
@@ -943,7 +943,7 @@ mod tests {
             create_live_portfolio_with(Arc::new(provider()), cached.to_string(), "USD", quiet)
                 .await;
         assert_eq!(status, NetworkStatus::Disconnected);
-        assert_eq!(by_ticker(&portfolio, "CACHED").get_balance(), 4.0);
+        assert_eq!(by_ticker(&portfolio, "CACHED").balance(), 4.0);
     }
 
     /// Base EUR. Every way an unpriced position can be sized.
@@ -1000,13 +1000,13 @@ mod tests {
         let estimate = |t: &str| by_ticker(&portfolio, t).excluded_estimate();
 
         let eur = by_ticker(&portfolio, "LIVEEUR");
-        assert_eq!(eur.get_name(), "Live Europe");
+        assert_eq!(eur.display_name(), "Live Europe");
         assert_eq!(eur.excluded_estimate(), None);
 
         // FX served from the cache without an as-of: the last-known as-of.
         let usd = by_ticker(&portfolio, "LIVEUSD");
         assert_eq!(usd.fx_rate(), Some(0.8));
-        assert_eq!(usd.get_balance(), 16.0);
+        assert_eq!(usd.balance(), 16.0);
         assert!(usd.fx_from_cache);
         assert_eq!(
             usd.runtime.fx_as_of.as_deref(),
@@ -1060,7 +1060,7 @@ mod tests {
         assert_eq!(estimate("GONEZERO"), None);
 
         // 100 cash + 10 LIVEEUR + 16 LIVEUSD; the rest is excluded.
-        assert_eq!(portfolio.get_total_value(), 126.0);
+        assert_eq!(portfolio.total_value(), 126.0);
     }
 
     #[tokio::test]

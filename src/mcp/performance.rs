@@ -554,9 +554,8 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
     }
 }
 
-pub fn r2(v: f64) -> f64 {
-    round2(v)
-}
+#[allow(deprecated)]
+pub use crate::deprecated::r2;
 
 #[cfg(test)]
 mod tests {

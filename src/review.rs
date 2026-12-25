@@ -68,8 +68,8 @@ impl Review {
         policy: &Policy,
         currency: &str,
     ) -> Self {
-        let portfolio_value = portfolio.get_total_value();
-        let actual_allocation = portfolio.get_allocation();
+        let portfolio_value = portfolio.total_value();
+        let actual_allocation = portfolio.allocation();
 
         let mut allocations = Vec::new();
         let mut findings = Vec::new();
@@ -125,7 +125,7 @@ impl Review {
 
         // Check for asset classes in portfolio but not in policy
         for (asset_class, actual_percent) in portfolio.sorted_allocation() {
-            if policy.get_allocation(&asset_class).is_none() {
+            if policy.allocation_target(&asset_class).is_none() {
                 findings.push(Finding {
                     severity: Severity::Warning,
                     category: "Unknown Asset Class".to_string(),
@@ -310,7 +310,7 @@ fn check_constraints(
                     passed: false,
                     message: format!(
                         "{} is {:.1}% of portfolio (limit: {:.1}%)",
-                        position.get_name(),
+                        position.display_name(),
                         weight,
                         limit
                     ),
@@ -342,19 +342,19 @@ fn check_data_quality(portfolio: &Portfolio, base_currency: &str) -> Vec<DataQua
 
     for position in &portfolio.positions {
         // Missing cost basis for securities
-        if position.get_ticker().is_some() && position.total_invested().is_none() {
+        if position.ticker().is_some() && position.total_invested().is_none() {
             issues.push(DataQualityIssue {
                 severity: Severity::Warning,
-                position: position.get_name().to_string(),
+                position: position.display_name().to_string(),
                 issue: "Missing cost basis — add Purchase entries for PnL tracking".to_string(),
             });
         }
 
         // No ticker for non-cash positions
-        if position.get_ticker().is_none() && !position.is_cash() {
+        if position.ticker().is_none() && !position.is_cash() {
             issues.push(DataQualityIssue {
                 severity: Severity::Warning,
-                position: position.get_name().to_string(),
+                position: position.display_name().to_string(),
                 issue: "No ticker — live pricing unavailable".to_string(),
             });
         }
@@ -363,7 +363,7 @@ fn check_data_quality(portfolio: &Portfolio, base_currency: &str) -> Vec<DataQua
         if position.price_status() == PriceStatus::FxUnavailable {
             issues.push(DataQualityIssue {
                 severity: Severity::Warning,
-                position: position.get_name().to_string(),
+                position: position.display_name().to_string(),
                 issue: format!(
                     "No FX rate for {} -> {} — excluded from totals",
                     position.price_currency().unwrap_or("?"),
@@ -373,7 +373,7 @@ fn check_data_quality(portfolio: &Portfolio, base_currency: &str) -> Vec<DataQua
         } else if !position.has_market_price() {
             issues.push(DataQualityIssue {
                 severity: Severity::Warning,
-                position: position.get_name().to_string(),
+                position: position.display_name().to_string(),
                 issue: "No market price — position excluded from totals".to_string(),
             });
         }

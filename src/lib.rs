@@ -25,6 +25,7 @@ pub mod commands;
 pub mod config;
 pub mod context;
 pub mod decision;
+mod deprecated;
 pub mod doctor;
 pub mod document;
 pub mod error;
@@ -45,10 +46,12 @@ pub mod workspace;
 
 pub use config::{AppConfig, AppMode, ThemeMode};
 pub use context::PortfolioContext;
+#[allow(deprecated)]
+pub use deprecated::from_string;
 pub use doctor::WorkspaceHealth;
 pub use policy::Policy;
 pub use portfolio::Portfolio;
-pub use position::{from_string, PortfolioPosition, Purchase};
+pub use position::{positions_from_str, PortfolioPosition, Purchase};
 pub use review::Review;
 pub use services::portfolio_loader::{
     check_positions, create_live_portfolio, create_live_portfolio_in, create_live_portfolio_with,
@@ -84,10 +87,10 @@ mod tests {
     #[test]
     fn positions_round_trip_through_json() {
         let json = r#"[{"Id":"pos_a","Name":"Cash","AssetClass":"Cash","Amount":1.5}]"#;
-        let written = positions_to_string(&position::from_string(json).unwrap()).unwrap();
-        let positions = position::from_string(&written).unwrap();
+        let written = positions_to_string(&position::positions_from_str(json).unwrap()).unwrap();
+        let positions = position::positions_from_str(&written).unwrap();
         assert_eq!(positions.len(), 1);
         assert_eq!(positions[0].id(), Some("pos_a"));
-        assert_eq!(positions[0].get_amount(), 1.5);
+        assert_eq!(positions[0].amount(), 1.5);
     }
 }

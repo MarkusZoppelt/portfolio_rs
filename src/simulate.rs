@@ -61,8 +61,8 @@ pub fn simulate_rebalance(
     policy: &Policy,
     currency: &str,
 ) -> RebalanceSimulation {
-    let portfolio_value = portfolio.get_total_value();
-    let actual_allocation = portfolio.get_allocation();
+    let portfolio_value = portfolio.total_value();
+    let actual_allocation = portfolio.allocation();
     let mut scenarios = Vec::new();
 
     // Scenario 1: Full rebalance to targets

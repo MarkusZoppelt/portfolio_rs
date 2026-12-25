@@ -14,6 +14,10 @@ use crate::services::quotes::{DailyBar, Quote, QuoteError, QuoteProvider};
 
 #[path = "position_io.rs"]
 mod io;
+#[allow(deprecated)]
+pub use crate::deprecated::from_string;
+pub use io::fetch_price_history;
+#[allow(deprecated)]
 pub use io::get_historic_price;
 pub(crate) use io::{
     yahoo_connector, yahoo_daily_bars, yahoo_latest, yahoo_name, yahoo_previous_close,
@@ -385,7 +389,7 @@ impl PortfolioPosition {
         self.last_spot = dec(last_spot);
     }
 
-    pub fn get_name(&self) -> &str {
+    pub fn display_name(&self) -> &str {
         if let Some(name) = &self.name {
             name
         } else if let Some(ticker) = &self.ticker {
@@ -395,15 +399,15 @@ impl PortfolioPosition {
         }
     }
 
-    pub fn get_asset_class(&self) -> &str {
+    pub fn asset_class(&self) -> &str {
         &self.asset_class
     }
 
-    pub fn get_balance(&self) -> f64 {
+    pub fn balance(&self) -> f64 {
         to_f64(self.balance_dec())
     }
 
-    /// Market value in the base currency (see [`Self::get_balance`]).
+    /// Market value in the base currency (see [`Self::balance`]).
     pub fn balance_dec(&self) -> Decimal {
         if let Some(_ticker) = &self.ticker {
             // An unavailable quote or FX rate is not a real zero-value holding. Never guess.
@@ -430,7 +434,7 @@ impl PortfolioPosition {
     /// The data-format amount: the sum of purchase quantities, or `Amount`
     /// without purchases (units for a ticker, the balance for cash, the value
     /// for a manual holding). See [`Self::quantity_dec`] for the quantity.
-    pub fn get_amount(&self) -> f64 {
+    pub fn amount(&self) -> f64 {
         to_f64(self.amount_dec())
     }
 
@@ -454,7 +458,7 @@ impl PortfolioPosition {
         }
     }
 
-    pub fn get_ticker(&self) -> Option<&str> {
+    pub fn ticker(&self) -> Option<&str> {
         self.ticker.as_deref()
     }
 
@@ -463,7 +467,7 @@ impl PortfolioPosition {
         self.ticker.is_none() && self.asset_class.eq_ignore_ascii_case("cash")
     }
 
-    pub fn get_name_option(&self) -> Option<&str> {
+    pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
@@ -571,7 +575,7 @@ impl PortfolioPosition {
 
     /// Market value in the base currency.
     pub fn market_value(&self) -> f64 {
-        self.get_balance()
+        self.balance()
     }
 
     /// Average purchase cost per unit in the quote currency (shown next to
@@ -683,11 +687,11 @@ impl PortfolioPosition {
         percent_change(self.last_spot, self.previous_close?).map(to_f64)
     }
 
-    pub fn get_purchases(&self) -> &[Purchase] {
+    pub fn purchases(&self) -> &[Purchase] {
         &self.purchases
     }
 
-    pub fn get_previous_close(&self) -> Option<f64> {
+    pub fn previous_close(&self) -> Option<f64> {
         self.previous_close.map(to_f64)
     }
 
@@ -721,7 +725,7 @@ impl PortfolioPosition {
     }
 }
 
-pub fn from_string(data: &str) -> Result<Vec<PortfolioPosition>> {
+pub fn positions_from_str(data: &str) -> Result<Vec<PortfolioPosition>> {
     serde_json::from_str::<Vec<PortfolioPosition>>(data)
         .wrap_err("failed to parse portfolio JSON - data is not well-formatted")
 }
@@ -986,7 +990,7 @@ pub(crate) fn apply_quote_result(position: &mut PortfolioPosition, close: Option
 ///
 /// A failed quote lookup, a quote with no usable close, or a failed name
 /// lookup does not drop the position. Name lookup failure leaves `name` unset
-/// ([`PortfolioPosition::get_name`] falls back to the ticker). The `Err`
+/// ([`PortfolioPosition::display_name`] falls back to the ticker). The `Err`
 /// variant is retained for unexpected failures; quote and name failures return `Ok`.
 pub async fn handle_position(
     position: &mut PortfolioPosition,
@@ -1123,13 +1127,13 @@ mod tests {
     #[test]
     fn test_position_id_is_optional_and_not_invented_on_read() {
         let legacy = r#"[{"Name": "Cash", "AssetClass": "Cash", "Amount": 1}]"#;
-        let positions = from_string(legacy).unwrap();
+        let positions = positions_from_str(legacy).unwrap();
         assert_eq!(positions[0].id(), None);
         let out = serde_json::to_string(&positions).unwrap();
         assert!(!out.contains("\"Id\""), "{out}");
 
         let with_id = r#"[{"Id": "pos_fixed", "Name": "Cash", "AssetClass": "Cash", "Amount": 1}]"#;
-        let mut positions = from_string(with_id).unwrap();
+        let mut positions = positions_from_str(with_id).unwrap();
         assert!(!ensure_position_ids(&mut positions));
         assert_eq!(positions[0].id(), Some("pos_fixed"));
         assert!(serde_json::to_string(&positions)
@@ -1221,7 +1225,7 @@ mod tests {
     #[tokio::test]
     async fn test_from_file() {
         let positions_str = fs::read_to_string("example_data.json").unwrap();
-        let positions = from_string(&positions_str).unwrap();
+        let positions = positions_from_str(&positions_str).unwrap();
         assert_eq!(positions.len(), 6);
         assert!(positions
             .iter()
@@ -1261,14 +1265,14 @@ mod tests {
         assert_eq!(position.price_status(), PriceStatus::Unavailable);
         assert_eq!(position.market_price(), 0.0);
         assert!(!position.has_market_price());
-        assert_eq!(position.get_balance(), 0.0);
+        assert_eq!(position.balance(), 0.0);
         assert!(position.pnl().is_none());
-        assert_eq!(position.get_ticker(), Some("SPY"));
-        assert_eq!(position.get_name(), "S&P 500");
-        assert_eq!(position.get_asset_class(), "Stocks");
-        assert_eq!(position.get_amount(), 4.0);
-        assert_eq!(position.get_purchases().len(), 1);
-        assert_eq!(position.get_previous_close(), Some(490.0));
+        assert_eq!(position.ticker(), Some("SPY"));
+        assert_eq!(position.display_name(), "S&P 500");
+        assert_eq!(position.asset_class(), "Stocks");
+        assert_eq!(position.amount(), 4.0);
+        assert_eq!(position.purchases().len(), 1);
+        assert_eq!(position.previous_close(), Some(490.0));
     }
 
     #[test]
@@ -1278,8 +1282,8 @@ mod tests {
         apply_quote_result(&mut position, Some(0.0));
         assert_eq!(position.price_status(), PriceStatus::Unavailable);
         assert_eq!(position.market_price(), 0.0);
-        assert_eq!(position.get_ticker(), Some("BTC-USD"));
-        assert_eq!(position.get_balance(), 0.0);
+        assert_eq!(position.ticker(), Some("BTC-USD"));
+        assert_eq!(position.balance(), 0.0);
 
         apply_quote_result(&mut position, Some(-1.0));
         assert_eq!(position.price_status(), PriceStatus::Unavailable);
@@ -1293,7 +1297,7 @@ mod tests {
         assert_eq!(position.price_status(), PriceStatus::Live);
         assert_eq!(position.market_price(), 450.25);
         assert!(position.has_market_price());
-        assert_eq!(position.get_balance(), 900.5);
+        assert_eq!(position.balance(), 900.5);
     }
 
     #[test]
@@ -1305,7 +1309,7 @@ mod tests {
             999.0,
             PriceStatus::Unavailable,
         );
-        assert_eq!(position.get_balance(), 0.0);
+        assert_eq!(position.balance(), 0.0);
         assert!(!position.has_market_price());
     }
 
@@ -1313,7 +1317,7 @@ mod tests {
     fn test_tickerless_always_has_market_price() {
         let cash = PortfolioPosition::for_test(None, "Cash", 25.0, 0.0, PriceStatus::Unavailable);
         assert!(cash.has_market_price());
-        assert_eq!(cash.get_balance(), 25.0);
+        assert_eq!(cash.balance(), 25.0);
     }
 
     #[test]
@@ -1338,7 +1342,7 @@ mod tests {
         assert!(!json.contains("Unavailable"));
         let parsed: PortfolioPosition = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.price_status(), PriceStatus::Live);
-        assert_eq!(parsed.get_ticker(), Some("SPY"));
+        assert_eq!(parsed.ticker(), Some("SPY"));
         assert_eq!(parsed.market_price(), 0.0);
     }
 
@@ -1382,7 +1386,7 @@ mod tests {
             estimated_price: None,
         }];
         assert_eq!(position.market_price(), 100.0);
-        assert_eq!(position.get_balance(), 150.0);
+        assert_eq!(position.balance(), 150.0);
         assert_eq!(position.average_cost(), Some(80.0));
         assert_eq!(position.total_invested(), Some(120.0));
         assert_eq!(position.pnl(), Some(30.0));
@@ -1399,7 +1403,7 @@ mod tests {
         );
         position.price_currency = Some("USD".to_string());
         assert!(!position.has_market_price());
-        assert_eq!(position.get_balance(), 0.0);
+        assert_eq!(position.balance(), 0.0);
         assert_eq!(position.pnl(), None);
     }
 
@@ -1419,8 +1423,8 @@ mod tests {
             })
             .collect();
         // In f64, 0.1 + 0.1 + 0.1 == 0.30000000000000004.
-        assert_eq!(position.get_amount(), 0.3);
-        assert_eq!(position.get_balance(), 1.515);
+        assert_eq!(position.amount(), 0.3);
+        assert_eq!(position.balance(), 1.515);
         assert_eq!(position.total_invested(), Some(1.65));
         assert_eq!(position.previous_day_value_dec(), dec(1.5));
         assert_eq!(position.day_pnl_dec(), Some(dec(0.015)));
@@ -1458,7 +1462,7 @@ mod tests {
             PortfolioPosition::for_test(Some("FAKE"), "Stocks", 3.0, 50.0, PriceStatus::Live);
         position.purchases = vec![buy(2.0, Some(10.0)), buy(1.0, None)];
         // Value counts all 3 units; a partial cost basis would overstate PnL.
-        assert_eq!(position.get_balance(), 150.0);
+        assert_eq!(position.balance(), 150.0);
         assert!(!position.has_complete_cost_basis());
         assert_eq!(position.total_invested(), None);
         assert_eq!(position.pnl(), None);
@@ -1487,8 +1491,8 @@ mod tests {
     fn test_manual_holding_without_purchases_is_one_item() {
         let manual = PortfolioPosition::for_test(None, "Other", 250.0, 0.0, PriceStatus::Live);
         assert_eq!(manual.quantity_dec(), Decimal::ONE);
-        assert_eq!(manual.get_amount(), 250.0);
-        assert_eq!(manual.get_balance(), 250.0);
+        assert_eq!(manual.amount(), 250.0);
+        assert_eq!(manual.balance(), 250.0);
 
         // Units for a ticker, the balance for cash.
         let etf = PortfolioPosition::for_test(Some("FAKE"), "Stocks", 4.0, 10.0, PriceStatus::Live);
@@ -1500,7 +1504,7 @@ mod tests {
         let mut bought = manual.clone();
         bought.purchases = vec![buy(2.0, Some(100.0))];
         assert_eq!(bought.quantity_dec(), dec(2.0));
-        assert_eq!(bought.get_balance(), 250.0);
+        assert_eq!(bought.balance(), 250.0);
     }
 
     fn utc_unix(year: i32, month: u32, day: u32, hour: u32) -> i64 {
@@ -1958,7 +1962,7 @@ mod tests {
         assert_eq!(updated.market_price(), 10.0);
         assert_eq!(updated.price_currency(), Some("EUR"));
         assert_eq!(updated.previous_close, Some(dec(9.0)));
-        assert_eq!(updated.get_name(), "Fake Fund");
+        assert_eq!(updated.display_name(), "Fake Fund");
         let estimates: Vec<Option<Decimal>> = updated
             .purchases
             .iter()
@@ -1972,7 +1976,7 @@ mod tests {
             PortfolioPosition::for_test(Some("FAKEBARE"), "Stocks", 1.0, 0.0, PriceStatus::Live);
         bare.name = Some("Mine".to_string());
         let updated = handle_position_with(&provider, &mut bare).await;
-        assert_eq!(updated.get_name(), "Mine");
+        assert_eq!(updated.display_name(), "Mine");
         assert_eq!(updated.previous_close, None);
         let mut unnamed =
             PortfolioPosition::for_test(Some("FAKEBARE"), "Stocks", 1.0, 0.0, PriceStatus::Live);
@@ -1991,6 +1995,6 @@ mod tests {
         // No ticker: unchanged.
         let mut cash = PortfolioPosition::for_test(None, "Cash", 5.0, 0.0, PriceStatus::Live);
         let updated = handle_position_with(&provider, &mut cash).await;
-        assert_eq!(updated.get_balance(), 5.0);
+        assert_eq!(updated.balance(), 5.0);
     }
 }

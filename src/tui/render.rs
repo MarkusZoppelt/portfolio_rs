@@ -15,7 +15,7 @@ use tui_big_text::{BigText, PixelSize};
 
 use super::app::purchases_newest_first;
 use super::format::{format_amount, format_big_value, format_currency};
-use super::history::get_historic_portfolio_data;
+use super::history::cumulative_invested_series;
 use super::{App, AppMode, Component, EditField, NetworkStatus, Tab};
 use crate::money::{percent_of, to_f64, Decimal};
 use crate::portfolio::Portfolio;
@@ -102,7 +102,7 @@ fn render_historic_graph(f: &mut Frame, area: Rect, portfolio: &Portfolio, app: 
     // Prefer async-computed weekly series if available, else fallback to simple cumulative
     let historic_data = match &app.historic_data {
         Some(series) => series.clone(),
-        None => get_historic_portfolio_data(portfolio, Utc::now()),
+        None => cumulative_invested_series(portfolio, Utc::now()),
     };
 
     if historic_data.is_empty() {
@@ -220,7 +220,7 @@ fn render_detailed_allocation_positions(f: &mut Frame, area: Rect, portfolio: &P
             // Horizontal bar, 1 to 30 characters wide
             let bar_width = (((percentage / 100.0) * 30.0) as usize).clamp(1, 30);
             // Truncate name to fit in available space
-            let display_name: String = position.get_name().chars().take(12).collect();
+            let display_name: String = position.display_name().chars().take(12).collect();
             Line::from(vec![
                 Span::styled("● ", Style::default().fg(color)),
                 Span::styled(
@@ -270,10 +270,9 @@ fn render_purchase_list(f: &mut Frame, area: Rect, app: &App) {
     let mut items = vec![ListItem::new("+ Add New Purchase").style(add_style)];
 
     // Existing purchases, newest first
-    for (display_index, (_original_index, purchase)) in
-        purchases_newest_first(position.get_purchases())
-            .iter()
-            .enumerate()
+    for (display_index, (_original_index, purchase)) in purchases_newest_first(position.purchases())
+        .iter()
+        .enumerate()
     {
         let date = purchase.date.as_deref().unwrap_or("No date");
         let price = purchase.effective_price().unwrap_or(Decimal::ZERO);
@@ -301,7 +300,7 @@ fn render_purchase_list(f: &mut Frame, area: Rect, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!("Purchase History - {}", position.get_name())),
+                .title(format!("Purchase History - {}", position.display_name())),
         )
         .highlight_style(Style::default().add_modifier(Modifier::BOLD));
 
@@ -340,7 +339,7 @@ fn render_purchase_form(f: &mut Frame, area: Rect, app: &App, verb: &str, title_
         ])
         .split(area);
 
-    let title = Paragraph::new(format!("{verb} Purchase - {}", position.get_name()))
+    let title = Paragraph::new(format!("{verb} Purchase - {}", position.display_name()))
         .block(Block::default().borders(Borders::ALL))
         .style(
             Style::default()
@@ -621,7 +620,7 @@ const BALANCE_COLUMNS: [Column; 10] = [
         width: 12,
     },
     Column {
-        component: Component::PnL,
+        component: Component::Pnl,
         header: "PnL",
         width: 12,
     },
@@ -639,7 +638,7 @@ const BALANCE_COLUMNS: [Column; 10] = [
 
 /// The `component` cell of `position`, colored by its value trend.
 fn position_cell(app: &App, position: &PortfolioPosition, component: Component) -> Cell<'static> {
-    let trend_style = Style::default().fg(app.get_trend_color(position.get_name(), Color::White));
+    let trend_style = Style::default().fg(app.trend_color(position.display_name(), Color::White));
     let plain = |text: String| Cell::from(text).style(trend_style);
     // A signed value in green or red, `-` when unknown.
     let signed = |value: Option<f64>, suffix: &str| match value {
@@ -651,18 +650,18 @@ fn position_cell(app: &App, position: &PortfolioPosition, component: Component) 
     let is_cash = position.is_cash();
     match component {
         // Live (ticker) positions are marked ●, static ones ○.
-        Component::Name if position.get_ticker().is_some() => {
-            plain(format!("● {}", position.get_name()))
+        Component::Name if position.ticker().is_some() => {
+            plain(format!("● {}", position.display_name()))
         }
-        Component::Name => plain(format!("○ {}", position.get_name())),
-        Component::AssetClass => plain(position.get_asset_class().to_string()),
-        Component::Amount => plain(format_amount(position.get_amount())),
-        Component::Balance => plain(format_currency(position.get_balance(), &app.currency)),
+        Component::Name => plain(format!("○ {}", position.display_name())),
+        Component::AssetClass => plain(position.asset_class().to_string()),
+        Component::Amount => plain(format_amount(position.amount())),
+        Component::Balance => plain(format_currency(position.balance(), &app.currency)),
         _ if is_cash => plain("-".to_string()),
         Component::Price => plain(format!("{:.2}", position.market_price())),
         Component::AvgCost => plain(or_dash(position.average_cost())),
         Component::Invested => plain(or_dash(position.total_invested())),
-        Component::PnL => signed(position.pnl(), ""),
+        Component::Pnl => signed(position.pnl(), ""),
         Component::Hist => signed(position.historic_variation_percent(), "%"),
         // The last table column, Component::Daily.
         _ => signed(position.daily_variation_percent(), "%"),
@@ -682,11 +681,11 @@ fn total_cell(app: &App, portfolio: &Portfolio, component: Component) -> Cell<'s
             to_f64(portfolio.cost_basis_totals_dec().0)
         )),
         Component::Balance => bold(
-            format_currency(portfolio.get_total_value(), &app.currency),
+            format_currency(portfolio.total_value(), &app.currency),
             Color::Green,
         ),
         // Same scope as the CLI and API: priced securities with a cost basis.
-        Component::PnL => signed(to_f64(portfolio.cost_basis_totals_dec().1), ""),
+        Component::Pnl => signed(to_f64(portfolio.cost_basis_totals_dec().1), ""),
         Component::Hist => signed(portfolio.hist_percent(), "%"),
         // Total daily variation over all positions (cash has no daily variation)
         Component::Daily => signed(portfolio.value_breakdown().day_percent(), "%"),
@@ -790,9 +789,9 @@ fn amount_preview(app: &App, position: &PortfolioPosition) -> (String, Style) {
     match app.edit_input.parse::<f64>() {
         Ok(new_amount) if new_amount < 0.0 => message("Amount cannot be negative", Color::Red),
         Ok(new_amount) => {
-            let new_balance = if position.get_ticker().is_some() {
+            let new_balance = if position.ticker().is_some() {
                 // For positions with tickers, calculate balance using last spot price
-                new_amount * (position.get_balance() / position.get_amount())
+                new_amount * (position.balance() / position.amount())
             } else {
                 // For cash positions, amount equals balance
                 new_amount
@@ -846,8 +845,8 @@ fn render_edit_dialog(f: &mut Frame, app: &App) {
 
     let position_info = format!(
         "Position: {} ({})",
-        position.get_name(),
-        position.get_asset_class()
+        position.display_name(),
+        position.asset_class()
     );
     let info_paragraph = Paragraph::new(position_info)
         .style(
@@ -860,8 +859,8 @@ fn render_edit_dialog(f: &mut Frame, app: &App) {
 
     let current_text = format!(
         "Current Amount: {}\nCurrent Balance: {}",
-        format_amount(position.get_amount()),
-        format_currency(position.get_balance(), &app.currency)
+        format_amount(position.amount()),
+        format_currency(position.balance(), &app.currency)
     );
     let current_paragraph = Paragraph::new(current_text)
         .style(Style::default().fg(Color::Gray))
@@ -957,9 +956,9 @@ fn render_asset_breakdown_grouped(f: &mut Frame, area: Rect, portfolio: &Portfol
             let trend_color = portfolio
                 .positions
                 .iter()
-                .find(|p| p.get_asset_class() == *asset_class)
+                .find(|p| p.asset_class() == *asset_class)
                 .map_or(Color::Cyan, |p| {
-                    app.get_trend_color(p.get_name(), Color::Cyan)
+                    app.trend_color(p.display_name(), Color::Cyan)
                 });
             let style = Style::default().fg(trend_color);
             ListItem::new(Line::from(vec![
@@ -1272,7 +1271,7 @@ mod tests {
         let mut app = app_with(POSITIONS).await;
         let stocks = app.portfolio.as_ref().unwrap().positions[0].clone();
         let cash = app.portfolio.as_ref().unwrap().positions[1].clone();
-        assert_eq!(cash.get_name(), "Cash");
+        assert_eq!(cash.display_name(), "Cash");
         let mut preview = |input: &str, position: &PortfolioPosition| {
             app.edit_input = input.into();
             let (text, style) = amount_preview(&app, position);
@@ -1393,7 +1392,11 @@ mod tests {
         );
         app.edit_field = EditField::Quantity;
         let mut portfolio = Portfolio::new();
-        portfolio.add_position(crate::position::from_string(PURCHASES).unwrap().remove(0));
+        portfolio.add_position(
+            crate::position::positions_from_str(PURCHASES)
+                .unwrap()
+                .remove(0),
+        );
         app.portfolio = Some(portfolio);
         app.current_tab = Tab::Balances;
         app.mode = AppMode::AddPurchase;

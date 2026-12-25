@@ -360,7 +360,7 @@ impl AppState {
         )
     }
 
-    pub async fn get_positions(&self) -> Vec<PositionDto> {
+    pub async fn positions(&self) -> Vec<PositionDto> {
         let portfolio = self.portfolio().await;
         portfolio
             .positions
@@ -370,22 +370,22 @@ impl AppState {
             .collect()
     }
 
-    pub async fn get_position(&self, id: usize) -> Result<PositionDto> {
-        self.get_position_by_key(&PositionKey::Index(id)).await
+    pub async fn position(&self, id: usize) -> Result<PositionDto> {
+        self.position_by_key(&PositionKey::Index(id)).await
     }
 
     /// Look up a position by stable `pos_` id or (legacy) array index.
-    pub async fn get_position_by_key(&self, key: &PositionKey) -> Result<PositionDto> {
+    pub async fn position_by_key(&self, key: &PositionKey) -> Result<PositionDto> {
         let portfolio = self.portfolio().await;
         key.index_in(&portfolio.positions)
             .map(|i| position_to_dto(i, &portfolio.positions[i]))
             .ok_or_else(|| eyre!("position not found"))
     }
 
-    pub async fn get_portfolio_summary(&self) -> PortfolioSummaryDto {
+    pub async fn portfolio_summary(&self) -> PortfolioSummaryDto {
         let portfolio = self.portfolio().await;
         let breakdown = portfolio.value_breakdown();
-        let allocation = portfolio.get_allocation();
+        let allocation = portfolio.allocation();
 
         // Same scope as the CLI and TUI: securities with a price and a
         // complete cost basis; cash and the rest are excluded (and flagged
@@ -403,7 +403,7 @@ impl AppState {
         let complete = portfolio
             .positions
             .iter()
-            .all(|p| p.get_ticker().is_none() || p.has_market_price());
+            .all(|p| p.ticker().is_none() || p.has_market_price());
 
         PortfolioSummaryDto {
             has_stale,
@@ -422,7 +422,7 @@ impl AppState {
         }
     }
 
-    pub async fn get_allocation(&self) -> Vec<AllocationItemDto> {
+    pub async fn allocation(&self) -> Vec<AllocationItemDto> {
         let portfolio = self.portfolio().await;
         let total = portfolio.total_value_dec();
         portfolio
@@ -436,7 +436,7 @@ impl AppState {
             .collect()
     }
 
-    pub async fn get_performance(&self) -> PerformanceDto {
+    pub async fn performance(&self) -> PerformanceDto {
         let portfolio = self.portfolio().await;
         let breakdown = portfolio.value_breakdown();
         let current_value = to_f64(breakdown.total);
@@ -637,7 +637,7 @@ impl AppState {
     }
 
     /// Build a portfolio context briefing from the currently loaded portfolio.
-    pub async fn get_context(&self) -> Result<PortfolioContext> {
+    pub async fn context(&self) -> Result<PortfolioContext> {
         let portfolio = self.portfolio().await;
         let currency = self.currency.read().await.clone();
         let network_status = format!("{:?}", *self.network_status.read().await);
@@ -651,7 +651,7 @@ impl AppState {
     }
 
     /// Review the current portfolio against the loaded policy.
-    pub async fn get_review(&self) -> Result<Review> {
+    pub async fn review(&self) -> Result<Review> {
         let portfolio = self.portfolio().await;
         let policy = self.required_policy().await?;
         Ok(Review::from_portfolio_and_policy(
@@ -662,7 +662,7 @@ impl AppState {
     }
 
     /// Simulate rebalancing scenarios against the loaded policy.
-    pub async fn get_simulation(&self) -> Result<RebalanceSimulation> {
+    pub async fn simulation(&self) -> Result<RebalanceSimulation> {
         let portfolio = self.portfolio().await;
         let policy = self.required_policy().await?;
         Ok(simulate_rebalance(
@@ -1192,7 +1192,7 @@ fn add_fetched_names(json: &mut String, portfolio: &Portfolio) {
     let names: HashMap<(&str, &str), &str> = portfolio
         .positions
         .iter()
-        .filter_map(|p| Some(((p.id()?, p.get_ticker()?), p.get_name_option()?)))
+        .filter_map(|p| Some(((p.id()?, p.ticker()?), p.name()?)))
         .collect();
     for position in values.iter_mut().filter_map(Value::as_object_mut) {
         let field = |key: &str| position.get(key).and_then(Value::as_str);
@@ -1228,10 +1228,10 @@ fn position_to_dto(id: usize, position: &PortfolioPosition) -> PositionDto {
     PositionDto {
         id,
         position_id: position.id().map(String::from),
-        name: position.get_name_option().map(String::from),
-        ticker: position.get_ticker().map(String::from),
-        asset_class: position.get_asset_class().to_string(),
-        amount: position.get_amount(),
+        name: position.name().map(String::from),
+        ticker: position.ticker().map(String::from),
+        asset_class: position.asset_class().to_string(),
+        amount: position.amount(),
         price: position.market_price(),
         value: position.market_value(),
         pnl: position.pnl(),
@@ -1240,7 +1240,7 @@ fn position_to_dto(id: usize, position: &PortfolioPosition) -> PositionDto {
         average_cost: position.average_cost(),
         invested: position.total_invested(),
         purchases: position
-            .get_purchases()
+            .purchases()
             .iter()
             .map(|p| PurchaseDto {
                 date: p.date.clone(),
@@ -1559,7 +1559,7 @@ mod tests {
             fetched_at: Instant::now(),
         });
 
-        let perf = state.get_performance().await;
+        let perf = state.performance().await;
         assert_eq!(perf.total_value, 5_800.0);
         assert_eq!(perf.cash_value, 5_000.0);
         assert_eq!(perf.securities_value, 800.0);
@@ -1609,7 +1609,7 @@ mod tests {
         let flagged: Vec<_> = portfolio
             .positions_without_cost_basis()
             .iter()
-            .map(|p| p.get_ticker().unwrap().to_string())
+            .map(|p| p.ticker().unwrap().to_string())
             .collect();
         assert_eq!(flagged, vec!["FAKENB"]);
 
@@ -1618,11 +1618,11 @@ mod tests {
             portfolio,
             fetched_at: Instant::now(),
         });
-        let summary = state.get_portfolio_summary().await;
+        let summary = state.portfolio_summary().await;
         assert_eq!(summary.total_invested, 1_000.0);
         assert_eq!(summary.total_pnl, -200.0);
         assert!((summary.pnl_percent - (-20.0)).abs() < 1e-9);
-        let perf = state.get_performance().await;
+        let perf = state.performance().await;
         assert_eq!(perf.invested, summary.total_invested);
         assert_eq!(perf.unrealized_pnl, summary.total_pnl);
     }
@@ -1677,7 +1677,7 @@ mod tests {
             state.policy().await.unwrap().name,
             default_balanced_growth_policy().name
         );
-        assert_eq!(state.get_positions().await.len(), 2);
+        assert_eq!(state.positions().await.len(), 2);
         assert_eq!(cfg.workspace_dir.as_deref(), Some(dir));
         assert_eq!(cfg.portfolio_file, None);
         let saved = AppConfig::load_from(&cfg_path).unwrap();
@@ -1900,14 +1900,14 @@ mod tests {
         let state = offline_state();
         let cash = r#"[{"Name": "Cash", "AssetClass": "Cash", "Amount": 1}]"#;
         state.set_positions_json(cash.to_string()).await;
-        assert_eq!(state.get_positions().await.len(), 1);
+        assert_eq!(state.positions().await.len(), 1);
         state.load_file(broken.to_str().unwrap()).await.unwrap();
-        assert!(state.get_positions().await.is_empty());
+        assert!(state.positions().await.is_empty());
 
         state.set_positions_json(cash.to_string()).await;
-        assert_eq!(state.get_positions().await.len(), 1);
+        assert_eq!(state.positions().await.len(), 1);
         state.set_positions_json("not json".to_string()).await;
-        assert!(state.get_positions().await.is_empty());
+        assert!(state.positions().await.is_empty());
     }
 
     #[tokio::test]
@@ -2064,7 +2064,7 @@ mod tests {
             .cache_portfolio_if_current(&valued_before, &before, "EUR")
             .await;
         assert!(state.portfolio_cache.read().await.is_none());
-        assert_eq!(state.get_positions().await.len(), 1);
+        assert_eq!(state.positions().await.len(), 1);
 
         // Same for a base currency changed in the meantime.
         let now = state.positions_json.read().await.clone();
@@ -2101,7 +2101,7 @@ mod tests {
                 .unwrap();
         }
         refreshes.await.unwrap();
-        assert_eq!(state.get_positions().await.len(), 50);
+        assert_eq!(state.positions().await.len(), 50);
     }
 
     #[tokio::test]
@@ -2135,18 +2135,18 @@ mod tests {
         let state = offline_state();
         state.set_positions_json(TWO_MANUAL.to_string()).await;
 
-        let house = state.get_position(1).await.unwrap();
+        let house = state.position(1).await.unwrap();
         assert_eq!(house.name.as_deref(), Some("House"));
         assert_eq!(house.position_id.as_deref(), Some("pos_house"));
         let by_id = state
-            .get_position_by_key(&PositionKey::Id("pos_cash".to_string()))
+            .position_by_key(&PositionKey::Id("pos_cash".to_string()))
             .await
             .unwrap();
         assert_eq!(by_id.id, 0);
-        let err = state.get_position(2).await.unwrap_err();
+        let err = state.position(2).await.unwrap_err();
         assert_eq!(err.to_string(), "position not found");
 
-        let allocation = state.get_allocation().await;
+        let allocation = state.allocation().await;
         let rows: Vec<(String, f64, f64)> = allocation
             .into_iter()
             .map(|a| (a.asset_class, a.percent, a.value))
@@ -2301,7 +2301,7 @@ mod tests {
         let state = offline_state();
         *state.portfolio_cache.write().await = cached(portfolio, Duration::from_secs(0));
 
-        let perf = state.get_performance().await;
+        let perf = state.performance().await;
         let gainers: Vec<(&str, f64, f64)> = perf
             .top_gainers
             .iter()

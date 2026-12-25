@@ -397,11 +397,11 @@ async fn persist(state: &ApiState) -> Result<(), ApiError> {
 }
 
 async fn get_portfolio(State(state): State<ApiState>) -> Json<PortfolioSummaryDto> {
-    Json(state.inner.get_portfolio_summary().await)
+    Json(state.inner.portfolio_summary().await)
 }
 
 async fn get_positions(State(state): State<ApiState>) -> Json<Vec<PositionDto>> {
-    Json(state.inner.get_positions().await)
+    Json(state.inner.positions().await)
 }
 
 async fn get_position(
@@ -410,31 +410,26 @@ async fn get_position(
 ) -> Result<Json<PositionDto>, ApiError> {
     state
         .inner
-        .get_position_by_key(&position_key(&id)?)
+        .position_by_key(&position_key(&id)?)
         .await
         .map(Json)
         .map_err(map_position_error)
 }
 
 async fn get_allocation(State(state): State<ApiState>) -> Json<Vec<AllocationItemDto>> {
-    Json(state.inner.get_allocation().await)
+    Json(state.inner.allocation().await)
 }
 
 async fn get_performance(State(state): State<ApiState>) -> Json<PerformanceDto> {
-    Json(state.inner.get_performance().await)
+    Json(state.inner.performance().await)
 }
 
 async fn get_context(State(state): State<ApiState>) -> Result<Json<PortfolioContext>, ApiError> {
-    state.inner.get_context().await.map(Json).map_err(internal)
+    state.inner.context().await.map(Json).map_err(internal)
 }
 
 async fn get_review(State(state): State<ApiState>) -> Result<Json<Review>, ApiError> {
-    state
-        .inner
-        .get_review()
-        .await
-        .map(Json)
-        .map_err(bad_request)
+    state.inner.review().await.map(Json).map_err(bad_request)
 }
 
 async fn get_simulation(
@@ -442,7 +437,7 @@ async fn get_simulation(
 ) -> Result<Json<RebalanceSimulation>, ApiError> {
     state
         .inner
-        .get_simulation()
+        .simulation()
         .await
         .map(Json)
         .map_err(bad_request)
@@ -476,7 +471,7 @@ async fn get_doctor(
 
 async fn refresh_prices(State(state): State<ApiState>) -> Json<PortfolioSummaryDto> {
     state.inner.refresh_prices().await;
-    Json(state.inner.get_portfolio_summary().await)
+    Json(state.inner.portfolio_summary().await)
 }
 
 async fn create_position(

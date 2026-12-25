@@ -61,7 +61,7 @@ pub(crate) async fn yahoo_previous_close(symbol: &str) -> Result<f64, QuoteError
 ///
 /// Returns the Yahoo error if the request fails and no earlier response for
 /// the same ticker and range is cached.
-pub async fn get_historic_price(
+pub async fn fetch_price_history(
     ticker: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
@@ -76,13 +76,27 @@ pub async fn get_historic_price(
     super::history_from(ticker, from, to, now, fetched)
 }
 
+/// Old name of [`fetch_price_history`].
+///
+/// # Errors
+///
+/// Returns the same errors as [`fetch_price_history`].
+#[deprecated(since = "0.12.0", note = "renamed to `fetch_price_history`")]
+pub async fn get_historic_price(
+    ticker: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Arc<yahoo::YResponse>, yahoo::YahooError> {
+    fetch_price_history(ticker, from, to).await
+}
+
 /// Daily bars in `[from, to]`, dated in the exchange's local time zone.
 pub(crate) async fn yahoo_daily_bars(
     symbol: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<DailyBar>, QuoteError> {
-    super::daily_bars_from(symbol, get_historic_price(symbol, from, to).await)
+    super::daily_bars_from(symbol, fetch_price_history(symbol, from, to).await)
 }
 
 /// Short name of a ticker, falling back to the last good one.
@@ -115,7 +129,7 @@ mod tests {
     #[ignore = "requires network access to Yahoo Finance"]
     async fn test_get_historic_price() {
         let date = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
-        let quote = get_historic_price("AAPL", date, date + chrono::Duration::days(3))
+        let quote = fetch_price_history("AAPL", date, date + chrono::Duration::days(3))
             .await
             .unwrap();
         assert_eq!(
@@ -150,10 +164,10 @@ mod tests {
         let updated_position = handle_position(&mut position)
             .await
             .expect("Error handling position");
-        assert_eq!(updated_position.get_name(), "Apple Inc.");
+        assert_eq!(updated_position.display_name(), "Apple Inc.");
         assert_eq!(
-            updated_position.get_balance(),
-            updated_position.get_amount() * updated_position.market_price()
+            updated_position.balance(),
+            updated_position.amount() * updated_position.market_price()
         );
     }
 }

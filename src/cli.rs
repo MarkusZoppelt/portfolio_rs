@@ -585,13 +585,16 @@ pub fn build_cli() -> Command {
         )
 }
 
-pub fn get_arg_value(matches: Option<&ArgMatches>, arg_name: &str) -> Option<String> {
+#[allow(deprecated)]
+pub use crate::deprecated::get_arg_value;
+
+pub fn arg_value(matches: Option<&ArgMatches>, arg_name: &str) -> Option<String> {
     matches.and_then(|m| m.get_one::<String>(arg_name).cloned())
 }
 
 pub fn parse_tab(tab_str: Option<String>) -> Option<Tab> {
     match tab_str {
-        Some(s) => Tab::from_str(&s).or(Some(Tab::Overview)),
+        Some(s) => Tab::parse(&s).or(Some(Tab::Overview)),
         None => Some(Tab::Overview),
     }
 }
@@ -728,7 +731,7 @@ mod tests {
     fn test_cli_with_tab_flag() {
         let matches = build_cli().get_matches_from(vec!["portfolio_rs", "--tab", "balances"]);
         assert_eq!(
-            get_arg_value(Some(&matches), "tab"),
+            arg_value(Some(&matches), "tab"),
             Some("balances".to_string())
         );
     }
@@ -738,11 +741,11 @@ mod tests {
         let matches =
             build_cli().get_matches_from(vec!["portfolio_rs", "data.json", "--tab", "balances"]);
         assert_eq!(
-            get_arg_value(Some(&matches), "FILE"),
+            arg_value(Some(&matches), "FILE"),
             Some("data.json".to_string())
         );
         assert_eq!(
-            get_arg_value(Some(&matches), "tab"),
+            arg_value(Some(&matches), "tab"),
             Some("balances".to_string())
         );
     }
@@ -752,11 +755,11 @@ mod tests {
         let matches =
             build_cli().get_matches_from(vec!["portfolio_rs", "--tab", "balances", "data.json"]);
         assert_eq!(
-            get_arg_value(Some(&matches), "FILE"),
+            arg_value(Some(&matches), "FILE"),
             Some("data.json".to_string())
         );
         assert_eq!(
-            get_arg_value(Some(&matches), "tab"),
+            arg_value(Some(&matches), "tab"),
             Some("balances".to_string())
         );
     }
@@ -765,7 +768,7 @@ mod tests {
     fn test_cli_default_tab() {
         let matches = build_cli().get_matches_from(vec!["portfolio_rs", "data.json"]);
         assert_eq!(
-            get_arg_value(Some(&matches), "tab"),
+            arg_value(Some(&matches), "tab"),
             Some("overview".to_string())
         );
     }
@@ -820,7 +823,7 @@ mod tests {
     fn test_get_arg_value_existing() {
         let matches = build_cli().get_matches_from(vec!["portfolio_rs", "--tab", "balances"]);
         assert_eq!(
-            get_arg_value(Some(&matches), "tab"),
+            arg_value(Some(&matches), "tab"),
             Some("balances".to_string())
         );
     }
@@ -828,12 +831,12 @@ mod tests {
     #[test]
     fn test_get_arg_value_missing() {
         let matches = build_cli().get_matches_from(vec!["portfolio_rs"]);
-        assert_eq!(get_arg_value(Some(&matches), "FILE"), None);
+        assert_eq!(arg_value(Some(&matches), "FILE"), None);
     }
 
     #[test]
     fn test_get_arg_value_none_matches() {
-        assert_eq!(get_arg_value(None, "tab"), None);
+        assert_eq!(arg_value(None, "tab"), None);
     }
 
     #[test]
