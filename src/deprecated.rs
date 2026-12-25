@@ -1,8 +1,7 @@
 //! Old names of renamed items.
 //!
 //! They forward to the new names, so that existing code keeps compiling. The
-//! compiler warns about each use and shows the new name. Free functions are
-//! re-exported from the modules they used to live in.
+//! compiler warns about each use and shows the new name.
 
 use chrono::{DateTime, Utc};
 use eyre::Result;
@@ -16,25 +15,12 @@ use crate::simulate::RebalanceSimulation;
 use crate::state::{
     AllocationItemDto, AppState, PerformanceDto, PortfolioSummaryDto, PositionDto, PositionKey,
 };
-use crate::tui::{App, Component, Tab};
 use crate::{Policy, Portfolio, PortfolioPosition, Purchase};
 
 /// Old name of [`crate::position::positions_from_str`].
 #[deprecated(since = "0.12.0", note = "renamed to `positions_from_str`")]
 pub fn from_string(data: &str) -> Result<Vec<PortfolioPosition>> {
     crate::position::positions_from_str(data)
-}
-
-/// Old name of [`crate::cli::arg_value`].
-#[deprecated(since = "0.12.0", note = "renamed to `arg_value`")]
-pub fn get_arg_value(matches: Option<&clap::ArgMatches>, arg_name: &str) -> Option<String> {
-    crate::cli::arg_value(matches, arg_name)
-}
-
-/// Old name of [`crate::mcp::snapshots::round2`].
-#[deprecated(since = "0.12.0", note = "use `mcp::snapshots::round2`")]
-pub fn r2(v: f64) -> f64 {
-    crate::mcp::snapshots::round2(v)
 }
 
 impl AppState {
@@ -181,53 +167,11 @@ impl Policy {
     }
 }
 
-impl App {
-    /// Old name of [`App::trend_color`].
-    #[deprecated(since = "0.12.0", note = "renamed to `trend_color`")]
-    pub fn get_trend_color(
-        &self,
-        name: &str,
-        base_color: ratatui::style::Color,
-    ) -> ratatui::style::Color {
-        self.trend_color(name, base_color)
-    }
-
-    /// Old name of [`App::current_input`].
-    #[deprecated(since = "0.12.0", note = "renamed to `current_input`")]
-    pub fn get_current_input(&self) -> &str {
-        self.current_input()
-    }
-
-    /// Old name of [`App::current_input_mut`].
-    #[deprecated(since = "0.12.0", note = "renamed to `current_input_mut`")]
-    pub fn get_current_input_mut(&mut self) -> &mut String {
-        self.current_input_mut()
-    }
-}
-
-impl Tab {
-    /// Old name of [`Tab::parse`].
-    #[allow(clippy::should_implement_trait)]
-    #[deprecated(since = "0.12.0", note = "renamed to `parse`")]
-    pub fn from_str(s: &str) -> Option<Self> {
-        Self::parse(s)
-    }
-}
-
-impl Component {
-    /// Old name of [`Component::Pnl`].
-    #[allow(non_upper_case_globals)]
-    #[deprecated(since = "0.12.0", note = "renamed to `Pnl`")]
-    pub const PnL: Component = Component::Pnl;
-}
-
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
     use super::*;
     use crate::services::quotes::{AnyProvider, FixtureProvider};
-    use crate::tui::DisabledComponents;
-    use ratatui::style::Color;
 
     const POSITIONS: &str = r#"[
         {"Name": "Fund", "Ticker": "FAKE", "AssetClass": "Stocks", "Amount": 2,
@@ -280,6 +224,7 @@ mod tests {
 
     #[tokio::test]
     async fn portfolio_aliases_return_the_same_values() {
+        assert_eq!(from_string(POSITIONS).unwrap().len(), 2);
         let portfolio = state().await.portfolio().await;
         assert_eq!(portfolio.get_total_value(), 300.0);
         assert_eq!(portfolio.get_allocation(), portfolio.allocation());
@@ -301,27 +246,5 @@ mod tests {
         assert_eq!(fund.get_ticker(), Some("FAKE"));
         assert_eq!(fund.get_purchases().len(), 1);
         assert_eq!(fund.get_previous_close(), Some(90.0));
-    }
-
-    #[test]
-    fn function_aliases_return_the_same_values() {
-        assert_eq!(from_string(POSITIONS).unwrap().len(), 2);
-        assert_eq!(get_arg_value(None, "tab"), None);
-        assert_eq!(r2(1.239), 1.24);
-    }
-
-    #[test]
-    fn tui_aliases_return_the_same_values() {
-        let mut app = App::new(
-            "EUR".to_string(),
-            String::new(),
-            String::new(),
-            DisabledComponents::default(),
-        );
-        assert_eq!(app.get_trend_color("Fund", Color::Blue), Color::Blue);
-        app.get_current_input_mut().push('2');
-        assert_eq!(app.get_current_input(), "2");
-        assert_eq!(Tab::from_str("balances"), Some(Tab::Balances));
-        assert_eq!(Component::PnL.as_str(), "pnl");
     }
 }

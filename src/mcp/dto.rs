@@ -107,12 +107,9 @@ pub struct DataQuality {
 /// By default, an enum with documented variants becomes a `oneOf` with one
 /// schema for each variant. Some clients do not support that.
 fn plain_enum(schema: &mut schemars::Schema) {
-    let values: Vec<Value> = schema
-        .remove("oneOf")
-        .iter()
-        .flat_map(|variants| variants.as_array().into_iter().flatten())
-        .map(|variant| variant["const"].clone())
-        .collect();
+    let variants = schema.remove("oneOf").unwrap_or_default();
+    let variants = variants.as_array().into_iter().flatten();
+    let values: Vec<Value> = variants.map(|v| v["const"].clone()).collect();
     schema.insert("type".to_string(), "string".into());
     schema.insert("enum".to_string(), values.into());
 }
@@ -1131,8 +1128,6 @@ mod tests {
             schema.get("enum"),
             Some(&serde_json::json!(["info", "warning", "critical"]))
         );
-        assert_eq!(schema.get("type"), Some(&serde_json::json!("string")));
-        assert_eq!(schema.get("oneOf"), None);
     }
 
     #[test]

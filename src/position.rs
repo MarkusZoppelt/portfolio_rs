@@ -37,8 +37,6 @@ mod io;
 #[allow(deprecated)]
 pub use crate::deprecated::from_string;
 pub use io::fetch_price_history;
-#[allow(deprecated)]
-pub use io::get_historic_price;
 pub(crate) use io::{
     yahoo_connector, yahoo_daily_bars, yahoo_latest, yahoo_name, yahoo_previous_close,
 };

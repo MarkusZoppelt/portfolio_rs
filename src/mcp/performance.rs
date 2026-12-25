@@ -591,9 +591,6 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
     }
 }
 
-#[allow(deprecated)]
-pub use crate::deprecated::r2;
-
 #[cfg(test)]
 mod tests {
     use super::*;

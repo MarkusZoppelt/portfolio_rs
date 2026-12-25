@@ -75,20 +75,6 @@ pub async fn fetch_price_history(
     super::history_from(ticker, from, to, now, fetched)
 }
 
-/// Old name of [`fetch_price_history`].
-///
-/// # Errors
-///
-/// Returns the same errors as [`fetch_price_history`].
-#[deprecated(since = "0.12.0", note = "renamed to `fetch_price_history`")]
-pub async fn get_historic_price(
-    ticker: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Arc<yahoo::YResponse>, yahoo::YahooError> {
-    fetch_price_history(ticker, from, to).await
-}
-
 /// Returns the daily bars between `from` and `to`, with dates in the time zone
 /// of the exchange.
 pub(crate) async fn yahoo_daily_bars(
@@ -128,7 +114,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires network access to Yahoo Finance"]
-    async fn test_get_historic_price() {
+    async fn test_fetch_price_history() {
         let date = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).unwrap();
         let quote = fetch_price_history("AAPL", date, date + chrono::Duration::days(3))
             .await
