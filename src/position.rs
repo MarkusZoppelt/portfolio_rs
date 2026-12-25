@@ -22,8 +22,11 @@ pub(crate) use io::{yahoo_daily_bars, yahoo_latest, yahoo_name, yahoo_previous_c
 type Cache<K, V> = LazyLock<Mutex<HashMap<K, V>>>;
 static QUOTE_CACHE: Cache<String, Arc<yahoo::YResponse>> = LazyLock::new(Default::default);
 static PREV_CLOSE_CACHE: Cache<String, f64> = LazyLock::new(Default::default);
-static HISTORIC_CACHE: Cache<(String, i64, i64), Arc<yahoo::YResponse>> =
-    LazyLock::new(Default::default);
+/// Ticker, start and end of a price history.
+type HistoryKey = (String, i64, i64);
+/// A price history and the time it was fetched.
+type FetchedHistory = (DateTime<Utc>, Arc<yahoo::YResponse>);
+static HISTORIC_CACHE: Cache<HistoryKey, FetchedHistory> = LazyLock::new(Default::default);
 static NAME_CACHE: Cache<String, String> = LazyLock::new(Default::default);
 
 /// Remembers a fetched value so a later failed fetch can fall back to it.
@@ -868,33 +871,39 @@ fn previous_close_from(
     prev_close.map_err(|e| QuoteError::Provider(e.to_string()))
 }
 
-/// The remembered history of a range that ended more than a day before `now`,
-/// if it has bars. Those closes no longer change, so there is no need to ask
-/// again; a range that is still open, or had no bars, is fetched anew.
+/// Return the cached price history of a range if its prices are final.
+///
+/// Prices are final when they were fetched more than a day after the range
+/// ended. An earlier response may contain a price from the middle of a trading
+/// day. Entries expire after a day, because a stock split changes past prices.
+///
+/// Returns `None` if there is no such entry or it contains no prices.
 fn settled_history(
     ticker: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<Arc<yahoo::YResponse>> {
-    if now - to <= chrono::Duration::days(1) {
-        return None;
-    }
+    let day = chrono::Duration::days(1);
     let key = (ticker.to_string(), from.timestamp(), to.timestamp());
-    recall(&HISTORIC_CACHE, &key, ())
-        .ok()
-        .filter(|history| history.quotes().is_ok_and(|bars| !bars.is_empty()))
+    let (fetched_at, history) = recall(&HISTORIC_CACHE, &key, ()).ok()?;
+    let is_final = fetched_at - to > day && now - fetched_at < day;
+    let has_prices = history.quotes().is_ok_and(|bars| !bars.is_empty());
+    (is_final && has_prices).then_some(history)
 }
 
-/// A `[from, to]` history fetch, or the last good one for the same range.
+/// A `[from, to]` history fetched at `now`, or the last good one for the same
+/// range.
 fn history_from(
     ticker: &str,
     from: DateTime<Utc>,
     to: DateTime<Utc>,
+    now: DateTime<Utc>,
     fetched: Result<yahoo::YResponse, yahoo::YahooError>,
 ) -> Result<Arc<yahoo::YResponse>, yahoo::YahooError> {
     let key = (ticker.to_string(), from.timestamp(), to.timestamp());
-    remember_or_recall(&HISTORIC_CACHE, key, fetched.map(Arc::new))
+    let fetched = fetched.map(|response| (now, Arc::new(response)));
+    remember_or_recall(&HISTORIC_CACHE, key, fetched).map(|(_, history)| history)
 }
 
 /// Daily bars of a history, dated in the exchange's local time zone.
@@ -1801,32 +1810,36 @@ mod tests {
         let days = thin_venue_days();
         let response = chart(&days, &[Some(10.0), Some(11.0), Some(12.0)], None, None);
 
-        let history = history_from("FAKE.HIST", from, to, Ok(response));
+        let history = history_from("FAKE.HIST", from, to, to, Ok(response));
         let bars = daily_bars_from("FAKE.HIST", history).unwrap();
         let dates: Vec<String> = bars.iter().map(|b| b.date.to_string()).collect();
         assert_eq!(dates, ["2026-10-22", "2026-10-23", "2026-10-26"]);
         assert_eq!(bars[2].close, 12.0);
 
         // Same range: the cached history; another range: no fallback.
-        let cached = history_from("FAKE.HIST", from, to, Err(down("x")));
+        let cached = history_from("FAKE.HIST", from, to, to, Err(down("x")));
         assert_eq!(daily_bars_from("FAKE.HIST", cached).unwrap(), bars);
         let other = history_from(
             "FAKE.HIST",
             from,
             to + chrono::Duration::days(1),
+            to,
             Err(down("x")),
         );
         let err = daily_bars_from("FAKE.HIST", other).unwrap_err();
         assert!(matches!(err, QuoteError::Provider(_)), "{err}");
 
-        // Asked again only while the range may still change.
-        let late = to + chrono::Duration::days(2);
-        assert!(settled_history("FAKE.HIST", from, to, late).is_some());
-        assert!(settled_history("FAKE.HIST", from, to, to).is_none());
-        assert!(settled_history("FAKE.OTHER", from, to, late).is_none());
-        let empty = chart(&days, &[None, None, None], None, None);
-        history_from("FAKE.EMPTY", from, to, Ok(empty)).unwrap();
-        assert!(settled_history("FAKE.EMPTY", from, to, late).is_none());
+        // The history above was fetched when the range ended, so its last
+        // price may not be final. A later fetch is reused for a day.
+        let hours = chrono::Duration::hours;
+        let late = to + hours(48);
+        assert!(settled_history("FAKE.HIST", from, to, late).is_none());
+        let price = |p: Option<f64>| Ok(chart(&days, &[p, p, p], None, None));
+        history_from("FAKE.HIST", from, to, late, price(Some(9.0))).unwrap();
+        assert!(settled_history("FAKE.HIST", from, to, late + hours(23)).is_some());
+        assert!(settled_history("FAKE.HIST", from, to, late + hours(25)).is_none());
+        history_from("FAKE.HIST", from, to, late, price(None)).unwrap();
+        assert!(settled_history("FAKE.HIST", from, to, late).is_none());
 
         // A chart without the close array has no bars.
         let no_close = chart(
