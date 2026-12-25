@@ -1111,30 +1111,41 @@ fn apply_changes(raw: &mut Value, before: &Value, after: &Value) {
     }
 }
 
-/// `after` with the unknown fields of the purchases it came from: the
-/// unchanged purchase it equals, else (an edit in place, so the number of
-/// purchases is the same) the one at its index.
+/// Return the purchases in `after`, with the unknown fields from `raw` added.
+///
+/// Purchases have no id, so each one is matched to the purchase it came from.
+/// An identical purchase is the best match. Otherwise it is the one at the
+/// same index, which covers a purchase that was edited. If the list got
+/// shorter, the index says nothing, and only identical purchases match. Each
+/// purchase in `raw` is used at most once.
 fn merge_purchases(raw: &[Value], before: &[Value], after: &[Value]) -> Value {
-    let edited_in_place = before.len() == after.len();
-    let source = |i: usize, purchase: &Value| {
-        let same_index = before.get(i) == Some(purchase);
-        let unchanged = || before.iter().position(|b| b == purchase);
-        same_index
-            .then_some(i)
-            .or_else(unchanged)
-            .or(edited_in_place.then_some(i))
+    let keeps_index = after.len() >= raw.len();
+    // First the purchases that did not change, so that no other takes theirs.
+    let mut sources: Vec<Option<usize>> = (0..after.len())
+        .map(|i| (keeps_index && before.get(i) == after.get(i)).then_some(i))
+        .collect();
+    let mut unused: Vec<usize> = (0..raw.len())
+        .filter(|j| !sources.contains(&Some(*j)))
+        .collect();
+    for (purchase, source) in after.iter().zip(&mut sources) {
+        if source.is_none() {
+            let same = unused.iter().position(|j| before.get(*j) == Some(purchase));
+            *source = same.map(|k| unused.remove(k));
+        }
+    }
+    if keeps_index {
+        for j in unused {
+            sources[j].get_or_insert(j);
+        }
+    }
+    let merge = |(purchase, source): (&Value, Option<usize>)| {
+        let mut merged = source
+            .and_then(|j| raw[j].as_object().cloned())
+            .unwrap_or_default();
+        merged.extend(purchase.as_object().cloned().unwrap_or_default());
+        Value::Object(merged)
     };
-    after
-        .iter()
-        .enumerate()
-        .map(|(i, purchase)| {
-            let mut merged = source(i, purchase)
-                .and_then(|i| raw.get(i)?.as_object().cloned())
-                .unwrap_or_default();
-            merged.extend(purchase.as_object().cloned().unwrap_or_default());
-            Value::Object(merged)
-        })
-        .collect()
+    after.iter().zip(sources).map(merge).collect()
 }
 
 /// `json` with the names `portfolio` fetched for positions that have none,
@@ -1890,6 +1901,45 @@ mod tests {
         }
     }
 
+    /// `Broker` stands for any field the app does not know. The other fields
+    /// are what the app compares.
+    #[test]
+    fn test_purchases_keep_their_own_unknown_fields() {
+        let list = |items: &str| -> Vec<Value> {
+            let purchase = |c: char| serde_json::json!({ "Quantity": c });
+            items.chars().map(purchase).collect()
+        };
+        // Each letter is a purchase, a repeated letter an identical one. The
+        // digits are the indexes of the brokers in the result.
+        for (before, after, expected) in [
+            ("ab", "xb", "01"),
+            ("ab", "xbc", "01-"),
+            ("ab", "bc", "1-"),
+            ("ab", "abb", "01-"),
+            ("abb", "bb", "12"),
+            ("bb", "xb", "01"),
+            ("ab", "bb", "01"),
+            ("ab", "ba", "10"),
+            ("abc", "x", "-"),
+        ] {
+            let before = list(before);
+            let mut raw = before.clone();
+            for (i, purchase) in raw.iter_mut().enumerate() {
+                purchase["Broker"] = Value::from(i.to_string());
+            }
+            let merged = merge_purchases(&raw, &before, &list(after));
+            let brokers = merged.as_array().unwrap().iter();
+            let brokers: String = brokers
+                .map(|p| p["Broker"].as_str().unwrap_or("-"))
+                .collect();
+            assert_eq!(brokers, expected, "{after}");
+        }
+        // Serde also reads a purchase written as an array.
+        let array = [serde_json::json!(["2025-01-01", 1])];
+        let merged = merge_purchases(&array, &list("a"), &list("b"));
+        assert_eq!(merged, Value::Array(list("b")));
+    }
+
     #[tokio::test]
     async fn test_unknown_fields_survive_edits_and_saves() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -1907,49 +1957,25 @@ mod tests {
         let read = || -> Vec<Value> {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap()
         };
-        let brokers = |position: &Value| -> Vec<Option<String>> {
-            let purchases = position["Purchases"].as_array().unwrap();
-            let broker = |p: &Value| p["Broker"].as_str().map(String::from);
-            purchases.iter().map(broker).collect()
-        };
-        let purchase = |date: &str, quantity, price| CreatePurchaseRequest {
-            date: Some(date.to_string()),
-            quantity,
-            price,
-            fees: None,
-        };
-        let update = |purchases| UpdatePositionRequest {
-            purchases: Some(purchases),
-            ..Default::default()
-        };
 
-        // An edited price keeps the purchase's other fields.
-        let edited = vec![
-            purchase("2025-01-02", 1.0, None),
-            purchase("2025-01-03", 2.0, Some(6.0)),
-        ];
-        state.update_position(0, update(edited)).await.unwrap();
+        let update = r#"{"purchases": [{"date": "2025-01-02", "quantity": 1},
+                                       {"date": "2025-01-03", "quantity": 2, "price": 6}]}"#;
+        let update = serde_json::from_str(update).unwrap();
+        state.update_position(0, update).await.unwrap();
         state.save().await.unwrap();
         let saved = read();
         assert_eq!(saved[0]["Notes"], "keep");
         assert_eq!(saved[1]["Iban"], "keep too");
+        assert_eq!(saved[0]["Purchases"][0]["Broker"], "A");
+        assert_eq!(saved[0]["Purchases"][1]["Broker"], "B");
         assert_eq!(saved[0]["Purchases"][1]["Price"], 6.0);
-        assert_eq!(brokers(&saved[0]), [Some("A".into()), Some("B".into())]);
 
-        // One removed, one added: the kept one is matched by its content.
-        let replaced = vec![
-            purchase("2025-01-03", 2.0, Some(6.0)),
-            purchase("2025-02-01", 9.0, None),
-            purchase("2025-02-02", 9.0, None),
-        ];
-        state.update_position(0, update(replaced)).await.unwrap();
         state.add_position(cash_request(5.0)).await.unwrap();
         state.delete_position(1).await.unwrap();
         state.save().await.unwrap();
         let saved = read();
         assert_eq!(saved.len(), 2);
         assert_eq!(saved[0]["Notes"], "keep");
-        assert_eq!(brokers(&saved[0]), [Some("B".into()), None, None]);
     }
 
     fn cash_request(amount: f64) -> CreatePositionRequest {
