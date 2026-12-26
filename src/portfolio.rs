@@ -239,6 +239,14 @@ impl Portfolio {
             .collect()
     }
 
+    /// Returns `true` if the total covers everything that is held.
+    ///
+    /// A position without any units is worth nothing, even without a price.
+    pub(crate) fn is_total_known(&self) -> bool {
+        let mut unpriced = self.positions_without_price().into_iter();
+        unpriced.all(|position| position.amount() == 0.0)
+    }
+
     /// Returns the share of each asset class in the total value, in percent.
     ///
     /// Upper and lower case do not matter. If a portfolio contains both
@@ -561,7 +569,7 @@ impl Portfolio {
         // "Since": total (incl. cash) vs. the last stored total balance. Both
         // are totals, but deposits and withdrawals in between are not accounted for.
         // A total without some of the positions cannot be compared.
-        let since_last_check_percent = if !self.positions_without_price().is_empty() {
+        let since_last_check_percent = if !self.is_total_known() {
             None
         } else if last_db.is_finite() {
             Some(percent_change(breakdown.total, dec(last_db)).map_or(0.0, to_f64))
@@ -1403,5 +1411,27 @@ mod coverage_tests {
         let trades = simulation.scenarios.iter().flat_map(|s| &s.trades);
         assert!(trades.clone().count() > 0);
         assert!(trades.clone().all(|trade| trade.amount == 0.0));
+    }
+
+    /// A sold ticker that is no longer listed is worth nothing, with or without
+    /// a price. The total is still complete.
+    #[tokio::test]
+    async fn since_ignores_sold_positions_without_a_price() {
+        let mut portfolio = Portfolio::new();
+        for (ticker, class, amount, status) in [
+            (None, "Cash", 1100.0, PriceStatus::Live),
+            (Some("GONE"), "Stocks", 0.0, PriceStatus::Unavailable),
+        ] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                ticker, class, amount, 0.0, status,
+            ));
+        }
+        assert!(portfolio.is_total_known());
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 0, 0).unwrap();
+        let provider = FixtureProvider::default();
+        let text = portfolio
+            .render_performance_with(&provider, 1000.0, now)
+            .await;
+        assert!(text.contains(" 10.00% "), "{text}");
     }
 }

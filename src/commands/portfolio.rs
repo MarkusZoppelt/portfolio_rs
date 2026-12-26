@@ -26,7 +26,7 @@ pub async fn handle_balances(sub_matches: &ArgMatches, cfg: &AppConfig) -> Resul
     let (mut portfolio, _network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
     portfolio.print(true);
-    if !portfolio.positions_without_price().is_empty() {
+    if !portfolio.is_total_known() {
         eprintln!("Warning: some positions have no price; the total was not stored");
     } else if let Err(e) = store_balance_in_db(&portfolio) {
         eprintln!("Warning: failed to store balance in database: {e:#}");
