@@ -226,30 +226,92 @@ fn position_effects_indexed(
         } else if any.kind == "manual" {
             book_manual(&mut eff, s, e, &interval, fx, sv, ev);
         } else {
-            let mut flows = 0.0;
-            let mut units = 0.0;
-            for tx in interval {
-                flows += tx_flow(tx, fx)?;
-                units += flow_sign(tx) * tx.quantity;
-            }
-            let quantity = |p: Option<&SnapshotPosition>| p.map_or(0.0, |p| p.quantity);
-            let unexplained = (quantity(e) - quantity(s) - units).abs() >= 1e-6;
-            eff.external_flows = flows;
-            if unexplained && (s.is_none() || !txs.all_dated(id)) {
-                // Units came or went at an unknown time and price. Their
-                // value must not count as a gain or a loss.
-                eff.net_contributions = ev - sv;
-                eff.external_unknown = ev - sv - flows;
-            } else {
-                eff.net_contributions = flows;
-                eff.market_effect = ev - sv - flows;
-            }
+            eff = market_effects(s, e, (&start.date, &end.date), id, txs)?.0;
         }
         out.insert(id.to_string(), (any.asset_class.clone(), eff));
     }
     let deposits = dated_cash_deposits(txs, &cash_ids, &start.date, &end.date);
     split_internal(&mut out, &cash_ids, deposits);
     Some(out)
+}
+
+/// Explains the change of a market position between two dates.
+///
+/// `s` and `e` are its entries at the start and the end. The second result is
+/// `true` if units came or went at an unknown time and price. Everything that
+/// the transactions do not explain is then an unknown contribution. Returns
+/// `None` if a value or the amount of a transaction is not known.
+fn market_effects(
+    s: Option<&SnapshotPosition>,
+    e: Option<&SnapshotPosition>,
+    (after, upto): (&str, &str),
+    id: &str,
+    txs: &TransactionIndex,
+) -> Option<(Effects, bool)> {
+    let value = |p: Option<&SnapshotPosition>| p.map_or(Some(0.0), |p| p.value_base);
+    let quantity = |p: Option<&SnapshotPosition>| p.map_or(0.0, |p| p.quantity);
+    let (sv, ev) = (value(s)?, value(e)?);
+    let fx = e.and_then(|p| p.fx_rate).or(s.and_then(|p| p.fx_rate));
+    let mut flows = 0.0;
+    let mut units = 0.0;
+    for tx in txs.for_position_between(id, after, upto) {
+        flows += tx_flow(tx, fx)?;
+        units += flow_sign(tx) * tx.quantity;
+    }
+    let differs = (quantity(e) - quantity(s) - units).abs() >= 1e-6;
+    let unknown = differs && (s.is_none() || !txs.all_dated(id));
+    let rest = ev - sv - flows;
+    let mut effects = Effects {
+        start_value: sv,
+        end_value: ev,
+        net_contributions: flows,
+        external_flows: flows,
+        ..Default::default()
+    };
+    if unknown {
+        effects.net_contributions = ev - sv;
+        effects.external_unknown = rest;
+    } else {
+        effects.market_effect = rest;
+    }
+    Some((effects, unknown))
+}
+
+/// Finds the known gains of a market position whose units changed at an unknown
+/// time.
+///
+/// Returns its `net_contributions` and `market_effect`, added up over the
+/// snapshots that have a value for it. Only the steps in which the units changed
+/// are then unknown. Returns `None` if the transactions explain the change of
+/// the whole period, or if the snapshots do not help.
+fn refine_unknown(id: &str, points: &[Snapshot], txs: &TransactionIndex) -> Option<(f64, f64)> {
+    let entry = |point: &Snapshot| {
+        let mut positions = point.positions.iter();
+        positions.position(|p| p.position_id == id)
+    };
+    let (first, last) = (points.first()?, points.last()?);
+    let start = entry(first).map(|i| &first.positions[i]);
+    let end = &last.positions[entry(last)?];
+    if end.kind != "market" || start.is_some_and(|p| p.kind != "market") {
+        return None;
+    }
+    let period = (first.date.as_str(), last.date.as_str());
+    if !market_effects(start, Some(end), period, id, txs)?.1 {
+        return None;
+    }
+    let mut sum = Effects::default();
+    let mut previous = (first.date.as_str(), start);
+    for point in &points[1..] {
+        let position = entry(point).map(|i| &point.positions[i]);
+        let usable = |p: &&SnapshotPosition| p.kind == "market" && p.value_base.is_some();
+        let Some(position) = position.filter(usable) else {
+            continue;
+        };
+        let step = (previous.0, point.date.as_str());
+        sum.add(&market_effects(previous.1, Some(position), step, id, txs)?.0);
+        previous = (&point.date, Some(position));
+    }
+    Some((sum.net_contributions, sum.market_effect))
 }
 
 /// Returns the recorded deposits minus withdrawals after `after`, up to and
@@ -429,12 +491,12 @@ fn split_internal(
 /// This finds a deposit on one day that pays for a purchase on a later day. A
 /// split over the whole period cannot see the connection.
 ///
-/// If the units of a market position can change without a dated transaction, its
-/// `net_contributions` and `market_effect` are also added up. Only the steps with
-/// such a change are then unknown, and not the whole period. Otherwise,
-/// `net_contributions` does not change.
+/// If the units of a market position changed at an unknown time, its
+/// `net_contributions` and `market_effect` are also added up from the snapshots
+/// that contain it, so that gains from before and after the change are kept.
+/// Otherwise, `net_contributions` does not change.
 ///
-/// Nothing happens if there are fewer than three snapshots or the value of a
+/// Apart from that, nothing happens if there are fewer than three snapshots or the value of a
 /// position in between is not known.
 pub fn split_stepwise(
     effects: &mut BTreeMap<String, (String, Effects)>,
@@ -445,6 +507,13 @@ pub fn split_stepwise(
         return;
     }
     let txs = TransactionIndex::new(txs);
+    for (id, (_, e)) in effects.iter_mut() {
+        if let Some((contributions, market)) = refine_unknown(id, points, &txs) {
+            e.external_unknown += contributions - e.net_contributions;
+            e.net_contributions = contributions;
+            e.market_effect = market;
+        }
+    }
     let mut sums: BTreeMap<String, Effects> = BTreeMap::new();
     for w in points.windows(2) {
         let Some(step) = position_effects_indexed(&w[0], &w[1], &txs) else {
@@ -454,17 +523,8 @@ pub fn split_stepwise(
             sums.entry(id).or_default().add(&e);
         }
     }
-    let is_market = |snapshot: &Snapshot, id: &str| {
-        let mut positions = snapshot.positions.iter();
-        positions.any(|p| p.position_id == id && p.kind == "market")
-    };
-    let (first, last) = (&points[0], &points[points.len() - 1]);
     for (id, (_, e)) in effects.iter_mut() {
         let sum = sums.remove(id).unwrap_or_default();
-        if is_market(first, id) && is_market(last, id) && !txs.all_dated(id) {
-            e.net_contributions = sum.net_contributions;
-            e.market_effect = sum.market_effect;
-        }
         e.internal_transfers = sum.internal_transfers;
         e.external_flows = sum.external_flows;
         e.external_unknown = sum.external_unknown;
@@ -1396,5 +1456,121 @@ mod tests {
         let a = &effects["a"].1;
         assert_eq!((a.market_effect, a.net_contributions), (0.0, 1_100.0));
         assert_eq!((a.external_flows, a.external_unknown), (100.0, 1_000.0));
+    }
+
+    /// Checks the market effect of `a` for a snapshot per day, given as units
+    /// and price. `None` is a day without the position.
+    #[track_caller]
+    fn check_days(days: &[Option<(f64, f64)>], txs: &[Transaction], market: f64, unknown: f64) {
+        let points: Vec<Snapshot> = (1..)
+            .zip(days)
+            .map(|(day, entry)| {
+                let (quantity, price) = entry.unwrap_or((0.0, 0.0));
+                let mut point = units(&format!("2026-01-{day:02}"), quantity, price);
+                if entry.is_none() {
+                    point.positions.remove(0);
+                }
+                point
+            })
+            .collect();
+        let (first, last) = (&points[0], points.last().unwrap());
+        let mut effects = position_effects(first, last, txs).unwrap();
+        split_stepwise(&mut effects, &points, txs);
+        let a = &effects["a"].1;
+        let parts = a.internal_transfers + a.external_flows + a.external_unknown;
+        assert_eq!((a.market_effect, a.external_unknown), (market, unknown));
+        assert_eq!(a.net_contributions, parts);
+        assert_eq!(a.net_contributions + a.market_effect, a.change());
+    }
+
+    /// 10 units double from 100 to 200, and the period as a whole is explained.
+    /// A wrong entry in between must not make a part of the gain unknown.
+    #[test]
+    fn a_temporary_gap_or_typo_keeps_the_gain() {
+        let gap = [Some((10.0, 100.0)), None, Some((10.0, 200.0))];
+        check_days(&gap, &[], 1_000.0, 0.0);
+        let typo = [
+            Some((10.0, 100.0)),
+            Some((100.0, 140.0)),
+            Some((10.0, 200.0)),
+        ];
+        check_days(&typo, &[], 1_000.0, 0.0);
+
+        // One unit bought for 160 on day 2, recorded on day 3.
+        let late = [
+            Some((10.0, 100.0)),
+            Some((10.0, 160.0)),
+            Some((11.0, 200.0)),
+        ];
+        let mut undated = buy("2025-01-01", 1_000.0);
+        undated.quantity = 10.0;
+        undated.date = None;
+        check_days(&late, &[undated, buy("2026-01-02", 160.0)], 1_040.0, 0.0);
+    }
+
+    /// The units change on the last day. Days without the position or its value
+    /// are skipped, also if they are days of another position.
+    #[test]
+    fn missing_values_do_not_hide_the_gain_before_a_change_of_units() {
+        let gap = [
+            Some((10.0, 100.0)),
+            None,
+            Some((10.0, 200.0)),
+            Some((11.0, 200.0)),
+        ];
+        check_days(&gap, &[], 1_000.0, 200.0);
+
+        for unpriced in [0, 1] {
+            let mut points = [
+                units("2026-01-01", 10.0, 100.0),
+                units("2026-01-02", 10.0, 150.0),
+                units("2026-01-03", 10.0, 200.0),
+                units("2026-01-04", 11.0, 200.0),
+            ];
+            points[1].positions[unpriced].value_base = None;
+            let mut effects = position_effects(&points[0], &points[3], &[]).unwrap();
+            split_stepwise(&mut effects, &points, &[]);
+            let a = &effects["a"].1;
+            assert_eq!((a.market_effect, a.external_unknown), (1_000.0, 200.0));
+            assert_eq!(a.net_contributions, 200.0);
+        }
+    }
+
+    /// 11 units are tracked from day 2 on, 1 of them bought that day for 100.
+    /// The price then doubles, which is a gain of 1100.
+    #[test]
+    fn a_new_position_gains_from_the_day_it_appears() {
+        let mut old = buy("2024-03-01", 1_000.0);
+        old.quantity = 10.0;
+        let mut start = units("2026-01-01", 1.0, 0.0);
+        start.positions.remove(0);
+        let points = [
+            start,
+            units("2026-01-02", 11.0, 100.0),
+            units("2026-01-03", 11.0, 200.0),
+        ];
+        let txs = [old, buy("2026-01-02", 100.0)];
+        let mut effects = position_effects(&points[0], &points[2], &txs).unwrap();
+        split_stepwise(&mut effects, &points, &txs);
+        let a = &effects["a"].1;
+        assert_eq!((a.market_effect, a.net_contributions), (1_100.0, 1_100.0));
+        assert_eq!((a.external_flows, a.external_unknown), (100.0, 1_000.0));
+    }
+
+    /// A position that was valued by hand before cannot be followed by units.
+    #[test]
+    fn a_former_manual_position_is_not_refined() {
+        let mut points = [
+            units("2026-01-01", 10.0, 100.0),
+            units("2026-01-02", 10.0, 200.0),
+            units("2026-01-03", 11.0, 200.0),
+        ];
+        points[0].positions[0].kind = "manual".into();
+        let index = TransactionIndex::new(&[]);
+        assert_eq!(refine_unknown("a", &points, &index), None);
+        points[0].positions[0].kind = "market".into();
+        let refined = refine_unknown("a", &points, &index);
+        assert_eq!(refined, Some((200.0, 1_000.0)));
+        assert_eq!(refine_unknown("c", &points, &index), None);
     }
 }

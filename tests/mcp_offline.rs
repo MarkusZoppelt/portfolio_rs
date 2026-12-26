@@ -4430,3 +4430,50 @@ async fn performance_breakdown_keeps_a_removed_position() {
     );
     client.cancel().await.unwrap();
 }
+
+/// 10 units double in value, then the user raises `Amount` to 11. The totals
+/// and the breakdown must both show the gain on the 10 units.
+#[tokio::test]
+async fn performance_totals_keep_the_gain_before_a_change_of_units() {
+    let tmp = TempDir::new().unwrap();
+    let options = || McpOptions {
+        file: Some(write_positions(
+            &tmp,
+            r#"[{"Id": "pos_a", "Ticker": "FAKEETF", "AssetClass": "Stocks", "Amount": 11}]"#,
+        )),
+        quotes: Some(fake_quotes()),
+        data_dir: Some(tmp.path().join("data")),
+        ..opts()
+    };
+    let (path, _, _) = portfolio_rs::mcp::record_snapshot(&options())
+        .await
+        .unwrap();
+    let today: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let unit = today["totalBase"].as_f64().unwrap() / 11.0;
+    let line = |offset: i64, value: f64| {
+        let mut snapshot = today.clone();
+        snapshot["date"] = json!(day(offset));
+        snapshot["totalBase"] = json!(value);
+        snapshot["positions"][0]["quantity"] = json!(10.0);
+        snapshot["positions"][0]["valueBase"] = json!(value);
+        snapshot
+    };
+    let lines = format!("{}\n{}\n", line(-7, 5.0 * unit), line(-1, 10.0 * unit));
+    std::fs::write(&path, lines).unwrap();
+
+    let client = connect(options()).await;
+    let arguments = json!({"period": "week", "groupBy": "position"});
+    let v = ok(&client, "get_performance", arguments).await;
+    let close = |value: &Value, expected: f64| {
+        let value = value.as_f64().unwrap();
+        assert!((value - expected).abs() < 0.011, "{expected}: {v}");
+    };
+    close(&v["change"], 6.0 * unit);
+    let row = &v["breakdown"][0];
+    for part in [&v, row] {
+        close(&part["marketEffect"], 5.0 * unit);
+        close(&part["netContributions"], unit);
+    }
+    close(&row["externalUnknown"], unit);
+    client.cancel().await.unwrap();
+}
