@@ -2,7 +2,7 @@
 
 use crate::money::{dec, percent_of, to_f64, Decimal};
 use crate::policy::Policy;
-use crate::portfolio::{asset_class_percent, Portfolio};
+use crate::portfolio::{asset_class_percent, drift, Portfolio};
 use crate::position::PriceStatus;
 use serde::Serialize;
 
@@ -132,7 +132,7 @@ impl Review {
         for target in &policy.allocations {
             let actual_percent = asset_class_percent(&actual_allocation, &target.asset_class);
 
-            let drift = actual_percent - target.target_percent;
+            let drift = drift(actual_percent, target.target_percent);
             let tolerance = target.tolerance_percent.unwrap_or(5.0);
             let within_tolerance = drift.abs() <= tolerance;
 
@@ -793,5 +793,32 @@ mod tests {
             md.contains("❌ **A**: check\n⚠️ **B**: check\nℹ️ **C**: check\n"),
             "{md}"
         );
+    }
+
+    /// 12.3 % is exactly 5 points above a target of 7.3 %, and so within the
+    /// tolerance. `12.3 - 7.3` is a little more than 5 as an `f64`.
+    #[test]
+    fn test_drift_equal_to_the_tolerance_is_within_it() {
+        let mut portfolio = Portfolio::new();
+        portfolio.add_position(cash(123.0));
+        portfolio.add_position(PortfolioPosition::for_test(
+            Some("FAKE"),
+            "Stocks",
+            1.0,
+            877.0,
+            PriceStatus::Live,
+        ));
+        let policy = unconstrained_policy(&[("Cash", 7.3), ("Stocks", 92.7)]);
+
+        let review = Review::from_portfolio_and_policy(&portfolio, &policy, "EUR");
+        for (row, drift) in review.allocations.iter().zip([5.0, -5.0]) {
+            assert_eq!(row.drift_percent, drift, "{}", row.asset_class);
+            assert!(row.within_tolerance, "{}", row.asset_class);
+        }
+        // The MCP server and the simulation agree.
+        let allocation = crate::mcp::analytics::allocation(&portfolio, Some(&policy), true, true);
+        assert!(allocation.classes.iter().all(|c| c.status == "within_band"));
+        let simulation = crate::simulate::simulate_rebalance(&portfolio, &policy, "EUR");
+        assert!(simulation.scenarios[1].trades.is_empty());
     }
 }

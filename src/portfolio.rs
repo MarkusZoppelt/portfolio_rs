@@ -601,6 +601,14 @@ pub(crate) fn asset_class_percent(allocation: &HashMap<String, f64>, asset_class
         .map_or(0.0, |(_, percent)| *percent)
 }
 
+/// Returns how far a share is above (positive) or below (negative) its target.
+///
+/// The difference of two `f64` values is often a little off. A share that is
+/// exactly at the edge of its tolerance would then count as outside.
+pub(crate) fn drift(actual_percent: f64, target_percent: f64) -> f64 {
+    to_f64(dec(actual_percent).saturating_sub(dec(target_percent)))
+}
+
 /// Calculates the past and the current value from the results of the price
 /// requests.
 ///

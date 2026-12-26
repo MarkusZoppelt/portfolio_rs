@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::money::{dec, to_f64, Decimal};
 use crate::policy::Policy;
-use crate::portfolio::{asset_class_percent, Portfolio};
+use crate::portfolio::{asset_class_percent, drift, Portfolio};
 
 /// The result of [`simulate_rebalance`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -86,7 +86,7 @@ pub fn simulate_rebalance(
 
     for target in &policy.allocations {
         let actual_percent = asset_class_percent(&actual_allocation, &target.asset_class);
-        let drift = actual_percent - target.target_percent;
+        let drift = drift(actual_percent, target.target_percent);
 
         if drift.abs() > 0.5 {
             let action = if drift > 0.0 { "Reduce" } else { "Increase" };
@@ -119,7 +119,7 @@ pub fn simulate_rebalance(
     let mut trades = Vec::new();
     for target in &policy.allocations {
         let actual_percent = asset_class_percent(&actual_allocation, &target.asset_class);
-        let drift = actual_percent - target.target_percent;
+        let drift = drift(actual_percent, target.target_percent);
         let tolerance = target.tolerance_percent.unwrap_or(5.0);
 
         // Only trade if outside tolerance
