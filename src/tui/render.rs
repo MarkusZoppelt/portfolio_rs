@@ -271,6 +271,9 @@ fn render_purchase_list(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Style::default().fg(Color::Green)
     };
+    let unit = position
+        .price_currency()
+        .map_or_else(String::new, |currency| format!(" {currency}"));
     let mut items = vec![ListItem::new("+ Add New Purchase").style(add_style)];
 
     // Existing purchases, newest first
@@ -292,7 +295,9 @@ fn render_purchase_list(f: &mut Frame, area: Rect, app: &App) {
         };
 
         let item_text = if price > 0.0 {
-            format!("{date} | Qty: {quantity:.4} | Price: ${price:.2} | Total: ${total:.2}")
+            format!(
+                "{date} | Qty: {quantity:.4} | Price: {price:.2}{unit} | Total: {total:.2}{unit}"
+            )
         } else {
             format!("{date} | Qty: {quantity:.4} | Price: Auto-filled")
         };
@@ -1091,7 +1096,7 @@ mod tests {
             &[
                 "Purchase History - Mystery",
                 "+ Add New Purchase",
-                "2025-01-01 | Qty: 2.0000 | Price: $7.50 | Total: $15.00",
+                "2025-01-01 | Qty: 2.0000 | Price: 7.50 | Total: 15.00",
                 "No date | Qty: 1.0000 | Price: Auto-filled",
                 "j/k: Navigate | Enter/a: Add New (first) or Edit (others) | Esc: Back",
             ],
@@ -1216,5 +1221,27 @@ mod tests {
         // The same goes for shares of nothing.
         let empty = app_with(r#"[{"Name": "Lost", "AssetClass": "Cash", "Amount": 0}]"#).await;
         assert_hides(&render(&empty, W, H), &["NaN"]);
+    }
+
+    /// Prices in the file are in the currency of the quote. The list always
+    /// showed dollars.
+    #[tokio::test]
+    async fn purchase_list_names_the_currency_of_the_quote() {
+        let mut app = app_with(
+            r#"[{"Name": "Bonds", "Ticker": "TLT", "AssetClass": "Bonds", "Amount": 2,
+                 "Purchases": [{"Date": "2025-02-03", "Quantity": 2, "Price": 1250}]}]"#,
+        )
+        .await;
+        app.current_tab = Tab::Balances;
+        app.mode = AppMode::PurchaseList;
+        for (currency, expected) in [
+            (Some("USD"), "Price: 1250.00 USD | Total: 2500.00 USD"),
+            (Some("GBp"), "Price: 1250.00 GBp | Total: 2500.00 GBp"),
+            (None, "Price: 1250.00 | Total: 2500.00"),
+        ] {
+            let portfolio = app.portfolio.as_mut().unwrap();
+            portfolio.positions[0].price_currency = currency.map(String::from);
+            assert_shows(&render(&app, W, H), &[expected]);
+        }
     }
 }
