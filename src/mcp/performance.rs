@@ -4,7 +4,8 @@
 //! and gains or losses. How this works depends on the kind of the position:
 //!
 //! - Market positions: Purchases and sales are contributions. The rest is the
-//!   effect of prices and exchange rates.
+//!   effect of prices and exchange rates. If the quantity changed without a
+//!   dated purchase or sale, the rest is an unknown contribution instead.
 //! - Cash: The whole change is a contribution. This includes interest and
 //!   dividends, because there are no records of them.
 //! - Manual positions: Purchases and sales are contributions. The rest is a new
@@ -97,6 +98,15 @@ impl<'a> TransactionIndex<'a> {
 
     fn for_position(&self, id: &str) -> &[&'a Transaction] {
         self.0.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns `true` if position `id` has transactions and each has a date.
+    ///
+    /// They then explain every change of its quantity, except for a stock
+    /// split, where the user corrects the recorded purchases.
+    fn all_dated(&self, id: &str) -> bool {
+        let txs = self.for_position(id);
+        !txs.is_empty() && txs.iter().all(|tx| tx.date.is_some())
     }
 
     /// Returns the transactions of position `id` that are dated after `after`,
@@ -217,12 +227,23 @@ fn position_effects_indexed(
             book_manual(&mut eff, s, e, &interval, fx, sv, ev);
         } else {
             let mut flows = 0.0;
+            let mut units = 0.0;
             for tx in interval {
                 flows += tx_flow(tx, fx)?;
+                units += flow_sign(tx) * tx.quantity;
             }
-            eff.net_contributions = flows;
+            let quantity = |p: Option<&SnapshotPosition>| p.map_or(0.0, |p| p.quantity);
+            let unexplained = (quantity(e) - quantity(s) - units).abs() >= 1e-6;
             eff.external_flows = flows;
-            eff.market_effect = ev - sv - flows;
+            if unexplained && !txs.all_dated(id) {
+                // Units came or went at an unknown time and price. Their
+                // value must not count as a gain or a loss.
+                eff.net_contributions = ev - sv;
+                eff.external_unknown = ev - sv - flows;
+            } else {
+                eff.net_contributions = flows;
+                eff.market_effect = ev - sv - flows;
+            }
         }
         out.insert(id.to_string(), (any.asset_class.clone(), eff));
     }
@@ -578,10 +599,14 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
                     continue;
                 }
                 let fx = en.and_then(|p| p.fx_rate).or(s.and_then(|p| p.fx_rate));
+                // What the transactions do not explain, see `all_dated`.
+                let mut rest = pe.net_contributions;
                 for tx in dated {
                     let amount = tx_flow(tx, fx).unwrap_or(0.0);
                     weighted += amount * weight(tx.date.as_deref().unwrap_or(date));
+                    rest -= amount;
                 }
+                weighted += rest * weight(date);
             }
         }
         let denom = v0 + weighted;
@@ -1134,5 +1159,87 @@ mod tests {
         let effects = position_effects(&points[0], &points[1], std::slice::from_ref(&sale));
         assert_eq!(total(&effects.unwrap()).market_effect, 100.0);
         assert_eq!(twr(&points, &[sale]), (None, "modified_dietz"));
+    }
+
+    /// A snapshot of 10 or more units of `a` at `price`, without cash.
+    fn units(date: &str, quantity: f64, price: f64) -> Snapshot {
+        let mut snapshot = snap(date, quantity * price, 0.0);
+        snapshot.positions[0].quantity = quantity;
+        snapshot
+    }
+
+    /// The user changed `Amount` from 10 to 20 units, or added a purchase
+    /// without a date. The 1000 that this added are not a gain.
+    #[test]
+    fn units_without_a_dated_transaction_are_an_unknown_flow() {
+        let points = [
+            units("2026-01-01", 10.0, 100.0),
+            units("2026-01-02", 20.0, 100.0),
+        ];
+        let mut undated = buy("2026-01-02", 1_000.0);
+        undated.date = None;
+        for txs in [vec![], vec![undated]] {
+            let effects = position_effects(&points[0], &points[1], &txs).unwrap();
+            let a = &effects["a"].1;
+            assert_eq!(a.market_effect, 0.0);
+            assert_eq!(a.net_contributions, 1_000.0);
+            assert_eq!(a.external_unknown, 1_000.0);
+            assert_eq!(twr(&points, &txs), (Some(0.0), "daily_twr"));
+        }
+    }
+
+    /// 5 units were bought for 500 on a known day and 5 at an unknown time.
+    #[test]
+    fn dated_and_undated_purchases_are_told_apart() {
+        let points = [
+            units("2026-01-01", 10.0, 100.0),
+            units("2026-01-11", 20.0, 100.0),
+        ];
+        let mut txs = [buy("2026-01-06", 500.0), buy("2026-01-06", 500.0)];
+        txs[0].quantity = 5.0;
+        txs[1].quantity = 5.0;
+        txs[1].date = None;
+        let effects = position_effects(&points[0], &points[1], &txs).unwrap();
+        let a = &effects["a"].1;
+        assert_eq!((a.external_flows, a.external_unknown), (500.0, 500.0));
+        assert_eq!(a.market_effect, 0.0);
+        assert_eq!(twr(&points, &txs), (Some(0.0), "modified_dietz"));
+    }
+
+    /// After a split, the user corrects the recorded purchase from 10 units at
+    /// 100 to 20 at 50. No money moved, so a later rise to 55 is a gain.
+    #[test]
+    fn a_corrected_split_is_not_a_flow() {
+        let points = [
+            units("2026-01-01", 10.0, 100.0),
+            units("2026-01-02", 20.0, 55.0),
+        ];
+        let mut old = buy("2025-06-02", 1_000.0);
+        old.quantity = 20.0;
+        let effects = position_effects(&points[0], &points[1], &[old]).unwrap();
+        assert_eq!(effects["a"].1.market_effect, 100.0);
+        assert_eq!(effects["a"].1.external_unknown, 0.0);
+    }
+
+    /// 100 of stock and 100 of cash. A buy for 100 on day 3 of 11, and new cash
+    /// of 50 that is seen on day 6. The gain is 30 on an average investment of
+    /// 200 + 100 * 0.8 + 50 * 0.5 = 305, also when the origin of the money for
+    /// the buy is not known.
+    #[test]
+    fn modified_dietz_counts_each_flow_once() {
+        let points = [
+            snap("2026-01-01", 100.0, 100.0),
+            snap("2026-01-06", 230.0, 150.0),
+            snap("2026-01-11", 230.0, 150.0),
+        ];
+        let txs = [buy("2026-01-03", 100.0)];
+        let effects = position_effects(&points[0], &points[1], &txs).unwrap();
+        assert_eq!(effects["a"].1.external_unknown, 100.0);
+        let (percent, method) = twr(&points, &txs);
+        assert_eq!(method, "modified_dietz");
+        assert!(
+            (percent.unwrap() - 30.0 / 305.0 * 100.0).abs() < 1e-9,
+            "{percent:?}"
+        );
     }
 }
