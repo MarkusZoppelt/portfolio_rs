@@ -556,3 +556,32 @@ fn mcp_accepts_gain_factors_and_stops_at_end_of_input() {
         "{stderr}"
     );
 }
+
+/// The example is worth 97208 with all prices, but only its cash can be valued
+/// without quotes. The missing prices must not look like a gain or a loss.
+#[test]
+fn since_never_compares_a_partial_total() {
+    let env = Env::new();
+    let since = |cmd: &mut Command| {
+        let (out, stdout, _) = run(cmd.args(["performance", EXAMPLE]));
+        assert!(out.status.success());
+        let lines: Vec<&str> = stdout.lines().collect();
+        let header = lines.iter().position(|l| l.contains("Since")).unwrap();
+        let row = lines[header + 2];
+        let cell = row.rsplit('┆').next().unwrap();
+        cell.trim_matches(|c: char| c == '│' || c.is_whitespace())
+            .to_string()
+    };
+
+    // A complete total was stored, and the prices are missing now.
+    let (out, _, stderr) = run(env.fixture_bin().args(["balances", EXAMPLE]));
+    assert!(out.status.success());
+    assert!(!stderr.contains("not stored"), "{stderr}");
+    assert_eq!(since(&mut env.bin()), "-");
+
+    // The partial total is not stored.
+    let (out, _, stderr) = run(env.bin().args(["balances", EXAMPLE]));
+    assert!(out.status.success());
+    assert!(stderr.contains("the total was not stored"), "{stderr}");
+    assert_eq!(since(&mut env.fixture_bin()), "0.00%");
+}
