@@ -76,6 +76,8 @@ pub fn simulate_rebalance(
     currency: &str,
 ) -> RebalanceSimulation {
     let portfolio_value = portfolio.total_value();
+    // Debts beyond the assets leave nothing to move.
+    let movable = dec(portfolio_value).max(Decimal::ZERO);
     let actual_allocation = portfolio.allocation();
     let mut scenarios = Vec::new();
 
@@ -90,9 +92,7 @@ pub fn simulate_rebalance(
 
         if drift.abs() > 0.5 {
             let action = if drift > 0.0 { "Reduce" } else { "Increase" };
-            let amount = to_f64(
-                dec(drift.abs()).saturating_mul(dec(portfolio_value)) / Decimal::ONE_HUNDRED,
-            );
+            let amount = to_f64(dec(drift.abs()).saturating_mul(movable) / Decimal::ONE_HUNDRED);
             trades.push(Trade {
                 asset_class: target.asset_class.clone(),
                 action: action.to_string(),
@@ -126,7 +126,7 @@ pub fn simulate_rebalance(
         if drift.abs() > tolerance {
             let action = if drift > 0.0 { "Reduce" } else { "Increase" };
             // Only rebalance half the drift
-            let amount = to_f64(dec(drift.abs()).saturating_mul(dec(portfolio_value)) / dec(200.0));
+            let amount = to_f64(dec(drift.abs()).saturating_mul(movable) / dec(200.0));
             trades.push(Trade {
                 asset_class: target.asset_class.clone(),
                 action: action.to_string(),
