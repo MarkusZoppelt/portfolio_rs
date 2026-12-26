@@ -585,3 +585,22 @@ fn since_never_compares_a_partial_total() {
     assert!(stderr.contains("the total was not stored"), "{stderr}");
     assert_eq!(since(&mut env.fixture_bin()), "0.00%");
 }
+
+/// A ticker that was sold completely has no price any more, but it is worth
+/// nothing. The total is stored and compared.
+#[test]
+fn balances_store_the_total_with_a_sold_position() {
+    let env = Env::new();
+    let file = env.path("sold.json");
+    let positions = r#"[{"Name": "Cash", "AssetClass": "Cash", "Amount": CASH},
+        {"Name": "Gone", "Ticker": "GONE", "AssetClass": "Stocks", "Amount": 0,
+         "Purchases": [{"Date": "2024-01-02", "Quantity": 5, "Price": 10},
+                       {"Date": "2024-02-02", "Quantity": -5, "Price": 12}]}]"#;
+    std::fs::write(&file, positions.replace("CASH", "1000")).unwrap();
+    let (out, _, stderr) = run(env.bin().arg("balances").arg(&file));
+    assert!(out.status.success());
+    assert!(!stderr.contains("not stored"), "{stderr}");
+    std::fs::write(&file, positions.replace("CASH", "1100")).unwrap();
+    let (_, stdout, _) = run(env.bin().arg("performance").arg(&file));
+    assert!(stdout.contains(" 10.00% "), "{stdout}");
+}

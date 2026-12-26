@@ -48,8 +48,8 @@ like: cash, ticker-less holdings, unpriced positions, and positions without a
 price at the period start are left out of both sides. Deposits, withdrawals,
 and trades during the period are not accounted for. 1D and "Since" compare
 total portfolio values (including cash). "Since" starts at the last total that
-`balances` stored. A total is only stored, and compared, if every position has
-a price.
+`balances` stored. A total is only stored, and compared, if every position
+that still has units has a price.
 
 For contribution-aware figures from stored snapshots, see `get_performance` in
 the [MCP server](mcp.md#performance-and-snapshots) docs.
