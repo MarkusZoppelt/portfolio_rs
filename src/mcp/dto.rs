@@ -388,7 +388,7 @@ pub const FINDING_CODES: &[(&str, &str, &str, &str)] = &[
         "performance_twr_unavailable",
         "data_quality",
         "info",
-        "The time-weighted return could not be computed (an intermediate snapshot is partial or a value is zero).",
+        "The time-weighted return could not be computed (an intermediate snapshot is partial, or the invested amount is not positive).",
     ),
     (
         "unknown_gain_factor_class",

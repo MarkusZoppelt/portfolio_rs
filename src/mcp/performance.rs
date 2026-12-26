@@ -516,7 +516,8 @@ fn days(a: &str, b: &str) -> Option<i64> {
 /// `modified_dietz`, an approximation that weights each contribution by the
 /// time it was invested.
 ///
-/// The return is `None` if a value is not known or the invested amount is zero.
+/// The return is `None` if a value is not known, or if the invested amount is
+/// zero or, for `modified_dietz`, negative on average.
 pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static str) {
     if points.len() < 2 {
         return (None, "modified_dietz");
@@ -584,7 +585,7 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
             }
         }
         let denom = v0 + weighted;
-        if denom == 0.0 {
+        if denom <= 0.0 {
             return (None, "modified_dietz");
         }
         (Some((v1 - v0 - flows) / denom * 100.0), "modified_dietz")
@@ -1117,5 +1118,21 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// 100 doubles to 200, 150 are taken out on day 3 of 11, and 50 are left.
+    /// That is a gain of 100, but the average invested amount
+    /// 100 - 150 * 0.8 = -20 is negative, and -500 % would be wrong.
+    #[test]
+    fn modified_dietz_needs_a_positive_average_investment() {
+        let points = [
+            snap("2026-01-01", 100.0, 0.0),
+            snap("2026-01-11", 50.0, 0.0),
+        ];
+        let mut sale = buy("2026-01-03", 150.0);
+        sale.tx_type = TxType::Sell;
+        let effects = position_effects(&points[0], &points[1], std::slice::from_ref(&sale));
+        assert_eq!(total(&effects.unwrap()).market_effect, 100.0);
+        assert_eq!(twr(&points, &[sale]), (None, "modified_dietz"));
     }
 }
