@@ -916,6 +916,18 @@ fn exchange_date(response: &yahoo::YResponse, timestamp: i64) -> Option<NaiveDat
     Some(DateTime::from_timestamp(timestamp + offset, 0)?.date_naive())
 }
 
+/// Returns the trading day of a daily bar that starts at `timestamp`.
+///
+/// The response only has the current offset from UTC. Bars that start at local
+/// midnight, such as those of futures and exchange rates, are at 23:00 on the
+/// day before if it is winter now and was summer then.
+fn bar_date(response: &yahoo::YResponse, timestamp: i64) -> Option<NaiveDate> {
+    let offset = response.metadata().map_or(0, |m| i64::from(m.gmtoffset));
+    let hour = 60 * 60;
+    let at_23 = (timestamp + offset).rem_euclid(24 * hour) == 23 * hour;
+    exchange_date(response, timestamp + if at_23 { hour } else { 0 })
+}
+
 /// Returns the previous close as seen at `now`.
 ///
 /// This is the newest positive close from before today, in the time zone of the
@@ -930,7 +942,7 @@ fn previous_close_at(response: &yahoo::YResponse, now: DateTime<Utc>) -> Option<
     quotes
         .iter()
         .rev()
-        .find(|q| positive_finite(q.close) && exchange_date(response, q.timestamp) < Some(today))
+        .find(|q| positive_finite(q.close) && bar_date(response, q.timestamp) < Some(today))
         .map(|q| q.close)
 }
 
@@ -1119,7 +1131,7 @@ fn daily_bars_from(
     Ok(quotes
         .iter()
         .filter_map(|q| {
-            let date = exchange_date(&resp, q.timestamp)?;
+            let date = bar_date(&resp, q.timestamp)?;
             Some(DailyBar {
                 date,
                 close: q.close,
@@ -2188,5 +2200,22 @@ mod tests {
         let mut cash = PortfolioPosition::for_test(None, "Cash", 5.0, 0.0, PriceStatus::Live);
         let updated = handle_position_with(&provider, &mut cash).await;
         assert_eq!(updated.balance(), 5.0);
+    }
+
+    /// Futures and exchange rates have bars that start at midnight in the time
+    /// zone of the exchange. The response only has today's offset, here the one
+    /// of winter. A bar of Tuesday 2025-07-01 starts at 22:00 UTC, which is
+    /// 23:00 on Monday with that offset.
+    #[test]
+    fn test_midnight_bars_keep_their_date_when_the_clocks_change() {
+        let times = [
+            utc_unix(2025, 6, 30, 22), // Tuesday in summer
+            utc_unix(2025, 12, 1, 23), // Tuesday in winter
+            utc_unix(2025, 12, 3, 8),  // Wednesday, a share at 09:00
+        ];
+        let response = chart(&times, &[Some(1.0), Some(2.0), Some(3.0)], None, None);
+        let bars = daily_bars_from("FAKE.MIDNIGHT", Ok(Arc::new(response))).unwrap();
+        let dates: Vec<String> = bars.iter().map(|bar| bar.date.to_string()).collect();
+        assert_eq!(dates, ["2025-07-01", "2025-12-02", "2025-12-03"]);
     }
 }
