@@ -1065,7 +1065,7 @@ pub struct PerformanceBreakdown {
     /// Money that entered or left the portfolio.
     pub external_flows: f64,
     /// Changes without a matching transaction, for example a position that
-    /// disappeared.
+    /// disappeared or a quantity that changed without a dated purchase.
     pub external_unknown: f64,
 }
 
