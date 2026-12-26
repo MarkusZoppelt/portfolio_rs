@@ -538,7 +538,7 @@ fn days(a: &str, b: &str) -> Option<i64> {
 /// time it was invested.
 ///
 /// The return is `None` if a value is not known, or if the invested amount is
-/// zero or, for `modified_dietz`, negative on average.
+/// not positive. For `modified_dietz`, this is the average of the period.
 pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static str) {
     if points.len() < 2 {
         return (None, "modified_dietz");
@@ -561,7 +561,7 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
     if daily {
         let mut growth = 1.0;
         for (_, e) in &intervals {
-            if e.start_value == 0.0 {
+            if e.start_value <= 0.0 {
                 return (None, "daily_twr");
             }
             growth *= (e.end_value - e.net_contributions) / e.start_value;
@@ -1266,5 +1266,18 @@ mod tests {
         ];
         let txs = [manual_buy("2026-01-06", 2.0, None, "missing")];
         assert_eq!(twr(&points, &txs), (Some(-25.0), "modified_dietz"));
+    }
+
+    /// A debt that shrinks from 200 to 100 is a gain. `-100 / -200` would be a
+    /// loss of 50 %.
+    #[test]
+    fn a_negative_start_value_has_no_daily_return() {
+        let points = [
+            snap("2026-01-01", 100.0, -300.0),
+            snap("2026-01-02", 200.0, -300.0),
+        ];
+        let effects = position_effects(&points[0], &points[1], &[]).unwrap();
+        assert_eq!(total(&effects).market_effect, 100.0);
+        assert_eq!(twr(&points, &[]), (None, "daily_twr"));
     }
 }
