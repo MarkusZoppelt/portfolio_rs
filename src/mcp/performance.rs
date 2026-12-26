@@ -599,14 +599,27 @@ pub fn twr(points: &[Snapshot], txs: &[Transaction]) -> (Option<f64>, &'static s
                     continue;
                 }
                 let fx = en.and_then(|p| p.fx_rate).or(s.and_then(|p| p.fx_rate));
-                // What the transactions do not explain, see `all_dated`.
+                // What the known amounts do not explain. This belongs to the
+                // transactions without an amount, or else to units without a
+                // dated transaction (see `all_dated`).
                 let mut rest = pe.net_contributions;
+                let mut unpriced = Vec::new();
                 for tx in dated {
-                    let amount = tx_flow(tx, fx).unwrap_or(0.0);
-                    weighted += amount * weight(tx.date.as_deref().unwrap_or(date));
-                    rest -= amount;
+                    let at = weight(tx.date.as_deref().unwrap_or(date));
+                    match tx_flow(tx, fx) {
+                        Some(amount) => {
+                            weighted += amount * at;
+                            rest -= amount;
+                        }
+                        None => unpriced.push(at),
+                    }
                 }
-                weighted += rest * weight(date);
+                weighted += rest
+                    * if unpriced.is_empty() {
+                        weight(date)
+                    } else {
+                        unpriced.iter().sum::<f64>() / unpriced.len() as f64
+                    };
             }
         }
         let denom = v0 + weighted;
@@ -1241,5 +1254,17 @@ mod tests {
             (percent.unwrap() - 30.0 / 305.0 * 100.0).abs() < 1e-9,
             "{percent:?}"
         );
+    }
+
+    /// 1 unit worth 200. Two more were bought on day 6 of 11 without a price,
+    /// so they count as 200 each. The loss of 100 is on 200 + 400 * 0.5 = 400.
+    #[test]
+    fn modified_dietz_includes_estimated_manual_buys() {
+        let points = [
+            manual_snap("2026-01-01", 1.0, 200.0),
+            manual_snap("2026-01-11", 3.0, 500.0),
+        ];
+        let txs = [manual_buy("2026-01-06", 2.0, None, "missing")];
+        assert_eq!(twr(&points, &txs), (Some(-25.0), "modified_dietz"));
     }
 }
