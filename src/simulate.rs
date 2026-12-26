@@ -70,6 +70,9 @@ pub struct AllocationItem {
 /// only by half the distance.
 ///
 /// `currency` is the base currency of the portfolio.
+///
+/// Positions without a price are not part of any share. The description of each
+/// scenario lists them.
 pub fn simulate_rebalance(
     portfolio: &Portfolio,
     policy: &Policy,
@@ -79,6 +82,15 @@ pub fn simulate_rebalance(
     // Debts beyond the assets leave nothing to move.
     let movable = dec(portfolio_value).max(Decimal::ZERO);
     let actual_allocation = portfolio.allocation();
+    let unpriced = portfolio.positions_without_price();
+    let describe = |text: &str| {
+        if unpriced.is_empty() {
+            return text.to_string();
+        }
+        let names: Vec<&str> = unpriced.iter().map(|p| p.display_name()).collect();
+        let names = names.join(", ");
+        format!("{text} Not included, because the price is missing: {names}.")
+    };
     let mut scenarios = Vec::new();
 
     // Scenario 1: Full rebalance to targets
@@ -109,7 +121,7 @@ pub fn simulate_rebalance(
 
     scenarios.push(RebalanceScenario {
         name: "Full Rebalance to Targets".to_string(),
-        description: "Rebalance all asset classes to policy targets.".to_string(),
+        description: describe("Rebalance all asset classes to policy targets."),
         trades,
         new_allocation: new_alloc,
         cash_impact,
@@ -138,8 +150,9 @@ pub fn simulate_rebalance(
 
     scenarios.push(RebalanceScenario {
         name: "Conservative Partial Rebalance".to_string(),
-        description: "Only rebalance positions that exceed tolerance bands, by half the drift."
-            .to_string(),
+        description: describe(
+            "Only rebalance positions that exceed tolerance bands, by half the drift.",
+        ),
         trades,
         new_allocation: Vec::new(), // Simplified
         cash_impact,
@@ -353,5 +366,36 @@ mod tests {
         assert!(sim.scenarios.iter().all(|s| s.trades.is_empty()));
         let md = sim.to_markdown();
         assert_eq!(md.matches("No trades needed.").count(), 2, "{md}");
+    }
+
+    /// Half of this portfolio is in bonds without a price. They look like 0 %,
+    /// so the suggestion to buy bonds needs a warning.
+    #[test]
+    fn test_positions_without_a_price_are_named() {
+        let mut portfolio = Portfolio::new();
+        for (name, class, price, status) in [
+            ("SHARES", "Stocks", 100.0, PriceStatus::Live),
+            ("BONDS", "Bonds", 0.0, PriceStatus::Unavailable),
+        ] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                Some(name),
+                class,
+                5.0,
+                price,
+                status,
+            ));
+        }
+        let policy = default_balanced_growth_policy();
+        let simulation = simulate_rebalance(&portfolio, &policy, "EUR");
+        for scenario in &simulation.scenarios {
+            let expected = "Not included, because the price is missing: BONDS.";
+            let text = &scenario.description;
+            assert!(text.ends_with(expected), "{text}");
+        }
+        assert!(simulation.to_markdown().contains("missing: BONDS."));
+
+        let complete = simulate_rebalance(&Portfolio::new(), &policy, "EUR");
+        let text = &complete.scenarios[0].description;
+        assert_eq!(text, "Rebalance all asset classes to policy targets.");
     }
 }
