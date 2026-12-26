@@ -335,7 +335,10 @@ pub async fn create_live_portfolio_with<P: QuoteProvider>(
         fx_prices.insert(symbol, quote.map(|q| q.price));
     }
     let fx_for = |ccy: &str| -> Option<crate::money::Decimal> {
-        let (symbol, scale) = fx_symbol(base_currency, ccy)?;
+        // No symbol: the amount is already in the base currency.
+        let Some((symbol, scale)) = fx_symbol(base_currency, ccy) else {
+            return Some(crate::money::Decimal::ONE);
+        };
         if symbol.is_empty() {
             return Some(dec(scale));
         }
@@ -1154,5 +1157,35 @@ mod tests {
         apply_fx(&mut position, "EUR", &fx);
         assert_eq!(position.fx_rate(), None);
         assert_eq!(position.price_status(), PriceStatus::FxUnavailable);
+    }
+
+    /// A position that is quoted in the base currency needs no exchange rate,
+    /// so its last known price or its cost must size it as well.
+    #[tokio::test]
+    async fn test_excluded_positions_in_the_base_currency_are_sized() {
+        let positions = r#"[
+            {"Name": "Last price", "Ticker": "GONE", "AssetClass": "Stocks", "Amount": 3},
+            {"Name": "Cost", "Ticker": "NEVER", "AssetClass": "Stocks", "Amount": 2,
+             "Currency": "EUR",
+             "Purchases": [{"Date": "2025-01-02", "Quantity": 2, "Price": 10}]}
+        ]"#;
+        let provider = Scripted {
+            last_known: HashMap::from([("GONE".to_string(), (50.0, Some("EUR".to_string())))]),
+            ..Default::default()
+        };
+        let (portfolio, _) = run(provider, positions, "EUR").await;
+        // 3 units at the last known 50 EUR.
+        assert_eq!(
+            by_ticker(&portfolio, "GONE").excluded_estimate(),
+            Some((dec(150.0), ExcludedBasis::LastPrice))
+        );
+        // 2 units bought at 10 EUR.
+        let cost = by_ticker(&portfolio, "NEVER");
+        assert_eq!(
+            cost.excluded_estimate(),
+            Some((dec(20.0), ExcludedBasis::CostBasis))
+        );
+        assert!(!cost.runtime.estimate_current_fx);
+        assert_eq!(portfolio.total_value(), 0.0);
     }
 }
