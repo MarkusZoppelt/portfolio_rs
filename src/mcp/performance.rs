@@ -1280,4 +1280,65 @@ mod tests {
         assert_eq!(total(&effects).market_effect, 100.0);
         assert_eq!(twr(&points, &[]), (None, "daily_twr"));
     }
+
+    /// One position is traded at random, at the price of each day and
+    /// the time-weighted return must be the return
+    /// of the price alone, and the market effect what the units gained.
+    #[test]
+    fn random_trades_do_not_change_the_return() {
+        let mut state = 7_u64;
+        let mut random = |max: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            ((state >> 33) % max) as f64
+        };
+        for _ in 0..200 {
+            let (first, mut held) = (random(90) + 10.0, random(50) + 1.0);
+            let mut price = first;
+            let mut gain = 0.0;
+            let mut txs = Vec::new();
+            let mut points = vec![units("2026-02-27", held, price)];
+            // The days cross the end of a month.
+            for date in ["2026-02-28", "2026-03-01", "2026-03-02", "2026-03-03"] {
+                let next = random(90) + 10.0;
+                gain += held * (next - price);
+                price = next;
+                // Sell at most half of the units, so that some always remain.
+                let traded = random(40) - (held / 2.0).min(20.0);
+                if traded != 0.0 {
+                    let mut tx = buy(date, traded.abs() * price);
+                    tx.quantity = traded.abs();
+                    if traded < 0.0 {
+                        tx.tx_type = TxType::Sell;
+                    }
+                    txs.push(tx);
+                    held += traded;
+                }
+                points.push(units(date, held, price));
+            }
+            let (percent, method) = twr(&points, &txs);
+            let expected = (price / first - 1.0) * 100.0;
+            assert_eq!(method, "daily_twr");
+            assert!((percent.unwrap() - expected).abs() < 1e-6, "{percent:?}");
+            let effect: f64 = points
+                .windows(2)
+                .map(|w| total(&position_effects(&w[0], &w[1], &txs).unwrap()).market_effect)
+                .sum();
+            assert!((effect - gain).abs() < 1e-6, "{effect} instead of {gain}");
+        }
+    }
+
+    /// `a` was removed from the file without a sale. That is not a loss of 100.
+    #[test]
+    fn a_vanished_position_is_an_unknown_flow() {
+        let start = snap("2026-01-01", 100.0, 10.0);
+        let mut end = snap("2026-01-02", 0.0, 10.0);
+        end.positions.remove(0);
+        end.total_base = 10.0;
+        let effects = position_effects(&start, &end, &[]).unwrap();
+        let a = &effects["a"].1;
+        assert_eq!((a.market_effect, a.external_unknown), (0.0, -100.0));
+        assert_eq!(twr(&[start, end], &[]), (Some(0.0), "daily_twr"));
+    }
 }
