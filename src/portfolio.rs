@@ -244,10 +244,10 @@ impl Portfolio {
     /// Upper and lower case do not matter. If a portfolio contains both
     /// `Stocks` and `stocks`, the result has one entry, named like the first
     /// of them in the portfolio. Positions without a market price are left
-    /// out. The map is empty if the total value is zero.
+    /// out. The map is empty if the total value is not positive.
     pub fn allocation(&self) -> HashMap<String, f64> {
         let total_value = self.total_value_dec();
-        if total_value.is_zero() {
+        if total_value <= Decimal::ZERO {
             return HashMap::new();
         }
 
@@ -1374,5 +1374,31 @@ mod coverage_tests {
         assert_eq!(period_return_percent(f64::NAN, 100.0), None);
         assert_eq!(period_return_percent(100.0, f64::INFINITY), None);
         assert_eq!(period_return_percent(110.0, 100.0), Some(10.0));
+    }
+
+    /// 100 in stocks and a loan of 300. Shares of a negative total have the
+    /// wrong sign: the stocks would be -50 % and the loan 150 %.
+    #[test]
+    fn debts_beyond_the_assets_have_no_allocation() {
+        let mut portfolio = Portfolio::new();
+        for (class, amount) in [("Stocks", 100.0), ("Loan", -300.0)] {
+            portfolio.add_position(PortfolioPosition::for_test(
+                None,
+                class,
+                amount,
+                0.0,
+                PriceStatus::Live,
+            ));
+        }
+        assert_eq!(portfolio.total_value(), -200.0);
+        assert!(portfolio.allocation().is_empty());
+        assert!(portfolio.sorted_allocation().is_empty());
+
+        // There is nothing to rebalance with. Amounts are never negative.
+        let policy = crate::policy::default_balanced_growth_policy();
+        let simulation = crate::simulate::simulate_rebalance(&portfolio, &policy, "EUR");
+        let trades = simulation.scenarios.iter().flat_map(|s| &s.trades);
+        assert!(trades.clone().count() > 0);
+        assert!(trades.clone().all(|trade| trade.amount == 0.0));
     }
 }
