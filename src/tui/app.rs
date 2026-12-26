@@ -194,7 +194,9 @@ impl App {
     pub fn update_trends(&mut self, portfolio: &Portfolio) {
         // Use a small threshold to avoid noise from tiny changes
         let threshold = 0.01; // 1 cent threshold
-        for position in &portfolio.positions {
+                              // A missing price says nothing about the value.
+        let priced = portfolio.positions.iter().filter(|p| p.has_market_price());
+        for position in priced {
             let name = position.display_name().to_string();
             let current_value = position.balance();
 
@@ -1299,5 +1301,35 @@ mod tests {
             .map(|(index, _)| index)
             .collect();
         assert_eq!(order, [2, 1, 0]);
+    }
+
+    /// 10 without a price is still 10 as far as anyone knows. Losing the quote
+    /// is not a fall, and getting it back is not a rise.
+    #[test]
+    fn test_trends_ignore_missing_prices() {
+        let mut app = App::new(
+            "USD".into(),
+            "[]".into(),
+            "p".into(),
+            DisabledComponents::default(),
+        );
+        let mut lost = Portfolio::new();
+        lost.add_position(PortfolioPosition::for_test(
+            Some("FAKE"),
+            "Stocks",
+            1.0,
+            0.0,
+            PriceStatus::Unavailable,
+        ));
+        for portfolio in [&priced(10.0), &lost, &priced(10.0)] {
+            app.update_trends(portfolio);
+            assert_eq!(
+                app.trends.get("FAKE").copied().unwrap_or(Trend::Neutral),
+                Trend::Neutral
+            );
+        }
+        app.update_trends(&lost);
+        app.update_trends(&priced(9.0));
+        assert_eq!(app.trends["FAKE"], Trend::Down);
     }
 }

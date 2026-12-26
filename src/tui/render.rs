@@ -218,9 +218,11 @@ fn render_detailed_allocation_positions(f: &mut Frame, area: Rect, portfolio: &P
         .zip(COLORS)
         .map(|(position, color)| {
             let percentage = percent_of(position.balance_dec(), portfolio.total_value_dec())
-                .map_or(f64::NAN, to_f64);
+                .filter(|_| position.has_market_price())
+                .map(to_f64);
+            let label = percentage.map_or_else(|| "n/a ".to_string(), |p| format!("{p:.1}%"));
             // Horizontal bar, 1 to 30 characters wide
-            let bar_width = (((percentage / 100.0) * 30.0) as usize).clamp(1, 30);
+            let bar_width = percentage.map_or(0, |p| (((p / 100.0) * 30.0) as usize).clamp(1, 30));
             // Truncate name to fit in available space
             let display_name: String = position.display_name().chars().take(12).collect();
             Line::from(vec![
@@ -229,7 +231,7 @@ fn render_detailed_allocation_positions(f: &mut Frame, area: Rect, portfolio: &P
                     format!("{display_name:<12}"),
                     Style::default().fg(Color::White),
                 ),
-                Span::styled(format!("{percentage:>6.1}% "), Style::default().fg(color)),
+                Span::styled(format!("{label:>7} "), Style::default().fg(color)),
                 Span::styled("█".repeat(bar_width), Style::default().fg(color)),
             ])
         })
@@ -659,8 +661,12 @@ fn position_cell(app: &App, position: &PortfolioPosition, component: Component) 
         Component::Name => plain(format!("○ {}", position.display_name())),
         Component::AssetClass => plain(position.asset_class().to_string()),
         Component::Amount => plain(format_amount(position.amount())),
+        Component::Balance if !position.has_market_price() => plain("n/a".to_string()),
         Component::Balance => plain(format_currency(position.balance(), &app.currency)),
         _ if is_cash => plain("-".to_string()),
+        // A manual holding is valued by hand. It has no price.
+        Component::Price if position.ticker().is_none() => plain("-".to_string()),
+        Component::Price if position.market_price() <= 0.0 => plain("n/a".to_string()),
         Component::Price => plain(format!("{:.2}", position.market_price())),
         Component::AvgCost => plain(or_dash(position.average_cost())),
         Component::Invested => plain(or_dash(position.total_invested())),
@@ -1183,5 +1189,32 @@ mod tests {
     fn centered_rect_takes_the_middle() {
         let area = centered_rect(50, 50, Rect::new(0, 0, 100, 40));
         assert_eq!(area, Rect::new(25, 10, 50, 20));
+    }
+
+    /// 10 units without a price are not worth 0. The balances table of the
+    /// command line shows `n/a` as well.
+    #[tokio::test]
+    async fn a_position_without_a_price_is_not_worth_zero() {
+        const ROWS: &str = r#"[
+            {"Name": "Cash", "AssetClass": "Cash", "Amount": 1000},
+            {"Name": "Lost", "Ticker": "ZZZ", "AssetClass": "Stocks", "Amount": 10}]"#;
+        let mut app = app_with(ROWS).await;
+        let row = |screen: &str| {
+            let line = screen.lines().find(|line| line.contains("● Lost"));
+            line.unwrap().to_string()
+        };
+        app.current_tab = Tab::Balances;
+        let table = row(&render(&app, W, H));
+        assert_eq!(table.matches("n/a").count(), 2, "{table}");
+        assert!(!table.contains("0.00"), "{table}");
+
+        app.current_tab = Tab::Overview;
+        let allocation = row(&render(&app, W, H));
+        assert!(allocation.contains("n/a"), "{allocation}");
+        assert!(!allocation.contains("0.0%"), "{allocation}");
+
+        // The same goes for shares of nothing.
+        let empty = app_with(r#"[{"Name": "Lost", "AssetClass": "Cash", "Amount": 0}]"#).await;
+        assert_hides(&render(&empty, W, H), &["NaN"]);
     }
 }
