@@ -16,6 +16,9 @@ use crate::{AppConfig, Portfolio};
 
 /// Prints the table of positions and records the total value.
 ///
+/// The total is not recorded if a position has no price. `performance` would
+/// show the missing part as a gain or a loss.
+///
 /// # Errors
 ///
 /// Returns an error if the portfolio file is not valid.
@@ -23,7 +26,9 @@ pub async fn handle_balances(sub_matches: &ArgMatches, cfg: &AppConfig) -> Resul
     let (mut portfolio, _network_status) = load_live_portfolio(sub_matches, cfg).await?;
     portfolio.sort_positions_by_value_desc();
     portfolio.print(true);
-    if let Err(e) = store_balance_in_db(&portfolio) {
+    if !portfolio.positions_without_price().is_empty() {
+        eprintln!("Warning: some positions have no price; the total was not stored");
+    } else if let Err(e) = store_balance_in_db(&portfolio) {
         eprintln!("Warning: failed to store balance in database: {e:#}");
     }
     Ok(())

@@ -560,10 +560,13 @@ impl Portfolio {
 
         // "Since": total (incl. cash) vs. the last stored total balance. Both
         // are totals, but deposits and withdrawals in between are not accounted for.
-        let since_last_check_percent = if last_db.is_finite() {
-            percent_change(breakdown.total, dec(last_db)).map_or(0.0, to_f64)
+        // A total without some of the positions cannot be compared.
+        let since_last_check_percent = if !self.positions_without_price().is_empty() {
+            None
+        } else if last_db.is_finite() {
+            Some(percent_change(breakdown.total, dec(last_db)).map_or(0.0, to_f64))
         } else {
-            0.0
+            Some(0.0)
         };
 
         let mut periods = styled_table(
@@ -572,7 +575,7 @@ impl Portfolio {
         );
         let mut row = vec![signed_pct(breakdown.day_percent())];
         row.extend(market_returns.into_iter().map(signed_pct_or_dash));
-        row.push(signed_pct(since_last_check_percent));
+        row.push(signed_pct_or_dash(since_last_check_percent));
         periods.add_row(row);
 
         // Top movers today
