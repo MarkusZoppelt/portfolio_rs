@@ -199,13 +199,20 @@ pub(crate) trait DailyBarSource: Sync {
 }
 
 /// Returns the first close in the week after `date`, from a request to `source`.
+///
+/// The request starts a day earlier. In Sydney, for example, a trading day can
+/// start before midnight UTC.
 pub(crate) async fn bars_close_on_or_after(
     source: &impl DailyBarSource,
     symbol: &str,
     date: DateTime<Utc>,
 ) -> Result<f64, QuoteError> {
     let bars = source
-        .daily_bars(symbol, date, date + chrono::Duration::days(7))
+        .daily_bars(
+            symbol,
+            date - chrono::Duration::days(1),
+            date + chrono::Duration::days(7),
+        )
         .await?;
     first_close_on_or_after(&bars, date.date_naive())
         .ok_or_else(|| QuoteError::Unavailable(symbol.to_string()))
@@ -757,14 +764,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_bars_close_on_or_after_fetches_a_week_from_the_date() {
+    async fn test_bars_close_on_or_after_fetches_a_week_around_the_date() {
         let source = Bars::new(Some(bars()));
         let sat = at(2025, 1, 4);
         assert_eq!(
             bars_close_on_or_after(&source, "FAKE", sat).await.unwrap(),
             11.0
         );
-        assert_eq!(source.windows(), vec![(sat, at(2025, 1, 11))]);
+        assert_eq!(source.windows(), vec![(at(2025, 1, 3), at(2025, 1, 11))]);
 
         let late = bars_close_on_or_after(&source, "FAKE", at(2025, 1, 8)).await;
         assert!(matches!(late, Err(QuoteError::Unavailable(s)) if s == "FAKE"));
@@ -976,5 +983,37 @@ mod tests {
         // Providers without a cache have nothing to write.
         fixture().flush_cache();
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    /// Bars of an exchange that opens at 23:00 UTC on the day before, like
+    /// Sydney in summer. The source only returns bars inside the window.
+    struct Sydney;
+
+    impl DailyBarSource for Sydney {
+        async fn daily_bars(
+            &self,
+            _symbol: &str,
+            from: DateTime<Utc>,
+            to: DateTime<Utc>,
+        ) -> Result<Vec<DailyBar>, QuoteError> {
+            let days = (6..=10).map(|day| (at(2025, 1, day), f64::from(day)));
+            Ok(days
+                .filter(|(day, _)| (from..to).contains(&(*day - chrono::Duration::hours(1))))
+                .map(|(day, close)| DailyBar {
+                    date: day.date_naive(),
+                    close,
+                })
+                .collect())
+        }
+    }
+
+    /// The close of Tuesday the 7th, not the one of Wednesday the 8th.
+    #[tokio::test]
+    async fn test_close_on_finds_bars_that_start_on_the_day_before_in_utc() {
+        let tuesday = at(2025, 1, 7);
+        let close = bars_close_on_or_after(&Sydney, "FAKE.AX", tuesday).await;
+        assert_eq!(close.unwrap(), 7.0);
+        let before = bars_close_before(&Sydney, "FAKE.AX", tuesday).await;
+        assert_eq!(before.unwrap(), 6.0);
     }
 }
