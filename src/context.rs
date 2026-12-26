@@ -275,7 +275,7 @@ impl PortfolioContext {
                 price_currency: if position.ticker().is_some() {
                     position
                         .price_currency()
-                        .map(str::to_uppercase)
+                        .map(String::from)
                         .or_else(|| position.has_market_price().then(|| currency.to_uppercase()))
                 } else {
                     None
@@ -876,5 +876,23 @@ mod tests {
                 "Asset-class concentration: Stocks is 90.00% of the portfolio.",
             ]
         );
+    }
+
+    /// 150 pence are 1.50 pounds. A `GBP` label would make the price 100 times
+    /// too high.
+    #[test]
+    fn test_minor_unit_prices_keep_their_unit() {
+        let mut position =
+            PortfolioPosition::for_test(Some("FAKE.L"), "Stocks", 10.0, 150.0, PriceStatus::Live);
+        position.price_currency = Some("GBp".to_string());
+        position.fx_rate = Some(crate::money::dec(0.01));
+        let mut portfolio = Portfolio::new();
+        portfolio.add_position(position);
+        let context = PortfolioContext::from_portfolio(&portfolio, "GBP", "Connected");
+        let row = &context.positions[0];
+        assert_eq!((row.price, row.value), (Some(150.0), Some(15.0)));
+        assert_eq!(row.price_currency.as_deref(), Some("GBp"));
+        let md = context.to_markdown();
+        assert!(md.contains("| 150.00 GBp | 15.00 GBP |"), "{md}");
     }
 }
