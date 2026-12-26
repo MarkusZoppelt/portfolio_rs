@@ -7,7 +7,9 @@ use super::dto::*;
 use crate::money::{dec, div, percent_of, saturating_sum, to_f64, Decimal};
 use crate::policy::{is_same_asset_class, Policy};
 use crate::portfolio::Portfolio;
-use crate::position::{parse_purchase_date, ExcludedBasis, PortfolioPosition, PriceStatus};
+use crate::position::{
+    fx_symbol, parse_purchase_date, ExcludedBasis, PortfolioPosition, PriceStatus,
+};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -1416,6 +1418,11 @@ pub fn transactions(
         } else {
             Some(base.to_string())
         };
+        // Only a change of unit, such as pence to pounds, needs no exchange rate.
+        let to_base = currency.as_deref().and_then(|c| match fx_symbol(base, c) {
+            None => Some(Decimal::ONE),
+            Some((symbol, scale)) => symbol.is_empty().then(|| dec(scale)),
+        });
         if p.is_cash() && p.purchases().is_empty() {
             let balance = p.balance_dec();
             out.push(Transaction {
@@ -1456,9 +1463,6 @@ pub fn transactions(
                     gross.saturating_add(fees)
                 }
             });
-            let same_ccy = currency
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(base));
             out.push(Transaction {
                 id: format!("tx_{id}_{i}"),
                 synthesized: false,
@@ -1483,7 +1487,7 @@ pub fn transactions(
                 fees: Some(money(fees)),
                 amount: amount.map(money),
                 currency: currency.clone(),
-                amount_base: if same_ccy { amount.map(money) } else { None },
+                amount_base: amount.zip(to_base).map(|(a, f)| money(a.saturating_mul(f))),
             });
         }
     }
@@ -1501,7 +1505,7 @@ pub fn transactions(
 mod tests {
     use super::*;
     use crate::portfolio::Portfolio;
-    use crate::position::{PortfolioPosition, PriceStatus};
+    use crate::position::{PortfolioPosition, PriceStatus, Purchase};
 
     #[test]
     fn unknown_gain_factor_class_lists_overrides_with_no_holding() {
@@ -2033,5 +2037,31 @@ mod tests {
             .find(|r| r.code == "cash_below_minimum_amount")
             .unwrap();
         assert!(cash.passed);
+    }
+
+    /// 10 shares at 150 pence and a fee of 500 pence cost 20 pounds.
+    #[test]
+    fn transactions_in_pence_are_converted_to_pounds() {
+        let transaction = |quote_currency: &str, base: &str| {
+            let mut position = priced("a", "Stocks", 150.0);
+            position.price_currency = Some(quote_currency.to_string());
+            position.purchases = vec![Purchase {
+                date: Some("2026-01-02".to_string()),
+                quantity: dec(10.0),
+                price: Some(dec(150.0)),
+                fees: Some(dec(500.0)),
+                estimated_price: None,
+            }];
+            transactions(&portfolio(vec![position]), base, None).remove(0)
+        };
+        for currency in ["GBp", "GBX"] {
+            let pence = transaction(currency, "GBP");
+            assert_eq!(pence.amount, Some(2000.0));
+            assert_eq!(pence.currency.as_deref(), Some(currency));
+            assert_eq!(pence.amount_base, Some(20.0));
+        }
+        assert_eq!(transaction("gbp", "GBP").amount_base, Some(2000.0));
+        // There is no rate for the day of the purchase.
+        assert_eq!(transaction("GBp", "EUR").amount_base, None);
     }
 }
