@@ -2,7 +2,9 @@
 
 use crate::policy::Policy;
 use crate::review::Review;
-use crate::services::portfolio_loader::{create_live_portfolio_with_logging, load_portfolio_file};
+use crate::services::portfolio_loader::{create_live_portfolio_with, load_portfolio_file};
+use crate::services::quotes::AnyProvider;
+use std::sync::Arc;
 
 /// Generates the Markdown text of a weekly report.
 ///
@@ -16,12 +18,31 @@ pub async fn generate_markdown_report(
     date: &str,
     currency: &str,
 ) -> String {
+    generate_markdown_report_with(
+        AnyProvider::configured(),
+        filename,
+        policy_file,
+        date,
+        currency,
+    )
+    .await
+}
+
+/// Does the work of [`generate_markdown_report`] with prices from `quotes`.
+pub(crate) async fn generate_markdown_report_with(
+    quotes: &AnyProvider,
+    filename: &str,
+    policy_file: &str,
+    date: &str,
+    currency: &str,
+) -> String {
     let mut content = format!("# Weekly Portfolio Report\n\nDate: {date}\n\n");
 
     if !filename.is_empty() {
         if let Ok(positions_str) = load_portfolio_file(filename) {
             let (portfolio, network_status) =
-                create_live_portfolio_with_logging(positions_str, true).await;
+                create_live_portfolio_with(Arc::new(quotes.clone()), positions_str, currency, true)
+                    .await;
 
             content.push_str("## Portfolio Summary\n\n");
             content.push_str(&format!(

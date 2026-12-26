@@ -3,7 +3,9 @@
 use crate::document::today;
 use crate::policy::Policy;
 use crate::review::Review;
-use crate::services::portfolio_loader::{create_live_portfolio_with_logging, load_portfolio_file};
+use crate::services::portfolio_loader::{create_live_portfolio_with, load_portfolio_file};
+use crate::services::quotes::AnyProvider;
+use std::sync::Arc;
 
 /// Generates the Markdown text of a decision record.
 ///
@@ -19,13 +21,32 @@ pub async fn generate_decision_draft(
     title: &str,
     currency: &str,
 ) -> String {
+    generate_decision_draft_with(
+        AnyProvider::configured(),
+        filename,
+        policy_file,
+        title,
+        currency,
+    )
+    .await
+}
+
+/// Does the work of [`generate_decision_draft`] with prices from `quotes`.
+pub(crate) async fn generate_decision_draft_with(
+    quotes: &AnyProvider,
+    filename: &str,
+    policy_file: &str,
+    title: &str,
+    currency: &str,
+) -> String {
     let date = today();
     let mut content = format!("# Decision: {title}\n\nDate: {date}\nStatus: Proposed\n\n");
 
     if !filename.is_empty() {
         if let Ok(positions_str) = load_portfolio_file(filename) {
             let (portfolio, _network_status) =
-                create_live_portfolio_with_logging(positions_str, true).await;
+                create_live_portfolio_with(Arc::new(quotes.clone()), positions_str, currency, true)
+                    .await;
 
             if let Ok(policy) = Policy::from_file(policy_file) {
                 let review = Review::from_portfolio_and_policy(&portfolio, &policy, currency);
