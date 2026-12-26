@@ -1074,14 +1074,6 @@ impl PortfolioServer {
             out.meta = meta;
             return Ok(Json(out));
         };
-        let t = perf::total(&effects);
-        out.start_value = Some(round2(t.start_value));
-        out.end_value = Some(round2(t.end_value));
-        out.change = Some(round2(t.change()));
-        out.net_contributions = Some(round2(t.net_contributions));
-        out.market_effect = Some(round2(t.market_effect));
-        out.income_effect = Some(0.0);
-        out.manual_revaluation = Some(round2(t.manual_revaluation));
         let mut points = vec![start.clone()];
         points.extend(
             snaps
@@ -1093,6 +1085,14 @@ impl PortfolioServer {
         // Per snapshot step, then summed. A deposit and a later buy from cash
         // match. One split over the whole span sees the same sign and does not.
         perf::split_stepwise(&mut effects, &points, &txs);
+        let t = perf::total(&effects);
+        out.start_value = Some(round2(t.start_value));
+        out.end_value = Some(round2(t.end_value));
+        out.change = Some(round2(t.change()));
+        out.net_contributions = Some(round2(t.net_contributions));
+        out.market_effect = Some(round2(t.market_effect));
+        out.income_effect = Some(0.0);
+        out.manual_revaluation = Some(round2(t.manual_revaluation));
         let (twr, method) = if points.iter().all(|p| p.complete) {
             perf::twr(&points, &txs)
         } else {
