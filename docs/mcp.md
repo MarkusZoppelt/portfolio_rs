@@ -133,8 +133,8 @@ booked as `externalUnknown`, flagged by a `performance_approximate` note
 (`detail.reason: estimated_manual_value`). Dates (`from`, `to` and every
 snapshot `date`) must be strict `YYYY-MM-DD`. Snapshot lines with bad JSON, a
 looser date, a missing field (such as a null `totalBase`), a negative position
-`valueBase`, or a `totalBase` more than 0.05 off the sum of the positions are
-skipped and counted in `dataCoverage.skippedLines`, with a
+`valueBase` for a quantity that is not negative, or a `totalBase` more than 0.05
+off the sum of the positions are skipped and counted in `dataCoverage.skippedLines`, with a
 `snapshot_lines_skipped` warning naming each line's reason (`detail.lines`)
 because they can move the start point. `portfolio_rs snapshot` never changes or
 removes skipped lines, so you can still repair them by hand. If it cannot read

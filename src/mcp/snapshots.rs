@@ -175,7 +175,7 @@ pub struct SkippedLine {
     /// - `bad_date`: The date is missing or not written as `YYYY-MM-DD`.
     /// - `total_base_null`: The total is null.
     /// - `incomplete_line`: Another field is missing or has the wrong type.
-    /// - `negative_value`: A value is negative or not a number.
+    /// - `negative_value`: A value is negative for a quantity that is not, or is not a number.
     /// - `total_mismatch`: The total is not the sum of the positions.
     pub reason: &'static str,
     /// The date of the line, if it has one.
@@ -228,10 +228,11 @@ fn parse(text: &str) -> (Vec<(usize, Snapshot)>, Vec<SkippedLine>) {
 /// Returns the code of the problem, or `None` if there is none. See
 /// [`SkippedLine::reason`] for the codes.
 pub fn validate(s: &Snapshot) -> Option<&'static str> {
-    if s.positions
-        .iter()
-        .any(|p| p.value_base.is_some_and(|v| v < 0.0 || !v.is_finite()))
-        || !s.total_base.is_finite()
+    if s.positions.iter().any(|p| {
+        // An overdrawn account has a negative quantity and value.
+        p.value_base
+            .is_some_and(|v| (v < 0.0 && p.quantity >= 0.0) || !v.is_finite())
+    }) || !s.total_base.is_finite()
     {
         return Some("negative_value");
     }
@@ -746,5 +747,36 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("snapshots.jsonl")]);
+    }
+
+    /// An overdrawn account is a debt, and its history stays readable.
+    #[test]
+    fn a_debt_is_read_back_as_it_was_written() {
+        let position = |id: &str, class: &str, amount: f64| {
+            crate::position::positions_from_str(&format!(
+                r#"[{{"Id":"{id}","Name":"{id}","AssetClass":"{class}","Amount":{amount}}}]"#
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let mut portfolio = Portfolio::new();
+        portfolio.add_position(position("pos_fund", "Stocks", 120.0));
+        portfolio.add_position(position("pos_debt", "Cash", -20.0));
+        let snapshot = from_portfolio(&portfolio, "EUR", "2026-01-01", false);
+        assert_eq!((snapshot.cash_base, snapshot.total_base), (-20.0, 100.0));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = snapshots_path(dir.path(), "main");
+        upsert(&path, &snapshot).unwrap();
+        let (all, bad) = read(&path);
+        assert_eq!(bad, vec![]);
+        assert_eq!(all[0].positions, snapshot.positions);
+
+        // A negative value for a positive amount is still a damaged line.
+        let mut damaged = snapshot;
+        let fund = damaged.positions.iter_mut().find(|p| p.quantity > 0.0);
+        fund.unwrap().value_base = Some(-120.0);
+        damaged.total_base = -140.0;
+        assert_eq!(validate(&damaged), Some("negative_value"));
     }
 }
