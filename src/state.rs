@@ -22,7 +22,7 @@ use crate::{
     check_positions,
     context::PortfolioContext,
     create_live_portfolio_with,
-    decision::generate_decision_draft,
+    decision::generate_decision_draft_with,
     doctor::{check_workspace, WorkspaceHealth},
     document::{
         decision_path, today, weekly_report_path, write_dated_document, DEFAULT_DECISION_TITLE,
@@ -30,7 +30,7 @@ use crate::{
     error::InvalidPositionError,
     load_portfolio_file,
     policy::{AllocationTarget, Constraints, Policy, RiskProfile},
-    report::generate_markdown_report,
+    report::generate_markdown_report_with,
     review::Review,
     simulate::{simulate_rebalance, RebalanceSimulation},
     validate::{validate_portfolio_file, ValidationReport},
@@ -861,8 +861,14 @@ impl AppState {
         let file_path = weekly_report_path(Path::new(&dir), &date);
         let file_path_str = path_to_string(&file_path)?;
         let (filename, policy_file) = self.report_inputs().await;
-        let content =
-            generate_markdown_report(&filename, &policy_file, &date, &self.currency().await).await;
+        let content = generate_markdown_report_with(
+            &self.quotes,
+            &filename,
+            &policy_file,
+            &date,
+            &self.currency().await,
+        )
+        .await;
 
         write_dated_document(
             &file_path,
@@ -899,8 +905,14 @@ impl AppState {
         let file_path = decision_path(Path::new(&dir), title);
         let file_path_str = path_to_string(&file_path)?;
         let (filename, policy_file) = self.report_inputs().await;
-        let content =
-            generate_decision_draft(&filename, &policy_file, title, &self.currency().await).await;
+        let content = generate_decision_draft_with(
+            &self.quotes,
+            &filename,
+            &policy_file,
+            title,
+            &self.currency().await,
+        )
+        .await;
 
         write_dated_document(
             &file_path,
@@ -2610,5 +2622,43 @@ mod tests {
         let by_ref = serde_json::to_value(PolicyDto::from(&policy)).unwrap();
         let owned = serde_json::to_value(PolicyDto::from(policy)).unwrap();
         assert_eq!(by_ref, owned);
+    }
+
+    /// 10 units at 110 USD and a rate of 1.10 USD per EUR are 1000 EUR or
+    /// 1100 USD. The documents must use the currency and the quotes of the
+    /// state, not the ones of the config file and the environment.
+    #[tokio::test]
+    async fn test_documents_agree_with_the_summary_of_the_state() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let workspace = tmp.path().to_str().unwrap().to_string();
+        std::fs::create_dir(tmp.path().join("portfolio")).unwrap();
+        let policy = default_balanced_growth_policy().to_toml().unwrap();
+        std::fs::write(tmp.path().join("portfolio/policy.toml"), policy).unwrap();
+        let path = tmp.path().join("positions.json");
+        std::fs::write(
+            &path,
+            r#"[{"Name": "Fake", "Ticker": "FAKE", "AssetClass": "Stocks", "Amount": 10}]"#,
+        )
+        .unwrap();
+        for (currency, value) in [("EUR", 1000.0), ("USD", 1100.0)] {
+            let fixture = crate::FixtureProvider::from_json(
+                r#"{"latest": {"FAKE": {"price": 110.0, "currency": "USD"},
+                               "EURUSD=X": {"price": 1.1, "currency": "USD"}}}"#,
+            )
+            .unwrap();
+            let quotes = AnyProvider::Fixture(Box::new(fixture));
+            let state = AppState::with_quotes(currency.to_string(), quotes);
+            state.load_file(path.to_str().unwrap()).await.unwrap();
+            *state.workspace_dir.write().await = Some(workspace.clone());
+
+            let total = state.portfolio_summary().await.total_value;
+            assert!((total - value).abs() < 1e-9, "{total}");
+            let report = state.generate_report(None, true).await.unwrap().content;
+            let expected = format!("- Total Value: {value:.2} {currency}\n");
+            assert!(report.contains(&expected), "{report}");
+            let draft = state.draft_decision(None, None, true).await.unwrap();
+            let expected = format!("Portfolio value: {value:.2} {currency}\n");
+            assert!(draft.content.contains(&expected), "{}", draft.content);
+        }
     }
 }
